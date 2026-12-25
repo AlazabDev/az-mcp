@@ -8,7 +8,7 @@ import LanguageSwitch from '@/components/ui/LanguageSwitch';
 import GitHubIcon from '@/components/icons/GitHubIcon';
 import { useEmbeddingSync } from '@/contexts/EmbeddingSyncContext';
 import { resolveBreadcrumbs } from '@/utils/navigationRegistry';
-import { alazabServices } from '@/data/alazabServices';
+import { ALAZAB_SERVICES_LABEL_KEY, alazabServices } from '@/data/alazabServices';
 
 interface HeaderProps {
   onToggleSidebar: () => void;
@@ -27,7 +27,7 @@ const Header: React.FC<HeaderProps> = ({ onToggleSidebar }) => {
       const service = alazabServices.find((item) => item.id === serviceId);
       return [
         { label: dashboardTitle, to: '/' },
-        { label: t('alazab.nav.services') },
+        { label: t(ALAZAB_SERVICES_LABEL_KEY) },
         { label: service?.label ?? serviceId },
       ];
     }

@@ -320,7 +320,12 @@ export class AppServer {
       // Add the wildcard route for SPA with base path
       if (fs.existsSync(path.join(this.frontendPath, 'index.html'))) {
         this.app.get(`${this.basePath}/*`, spaPageRateLimiter, (_req, res) => {
-          res.sendFile(path.join(this.frontendPath!, 'index.html'));
+          // Built assets use relative URLs, so a page opened directly at a nested
+          // path (/integrations/daftra) needs <base> or it renders blank.
+          const html = fs.readFileSync(path.join(this.frontendPath!, 'index.html'), 'utf8');
+          res
+            .type('html')
+            .send(html.replace(/<head([^>]*)>/i, `$&<base href="${this.basePath}/">`));
         });
 
         // Also handle root redirect if base path is set
