@@ -8,8 +8,9 @@
 [![License](https://img.shields.io/github/license/samanhappy/mcphub)](LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/2BJehJZVH5)
 [![GitHub stars](https://img.shields.io/github/stars/samanhappy/mcphub?style=social)](https://github.com/samanhappy/mcphub/stargazers)
+[![Enterprise](https://img.shields.io/badge/Enterprise-Early_Access-0f62fe)](https://www.mcphub.app/zh/pricing)
 
-[English](README.md) | [Français](README.fr.md) | 中文版
+[English](README.md) | [Français](README.fr.md) | 中文版 | [日本語](README.ja.md) | [Русский](README.ru.md) | [Tiếng Việt](README.vi.md) | [العربية](README.ar.md)
 
 MCPHub 是 AI 客户端与 MCP 服务器之间的统一控制点。一次连接本地和远程 MCP 服务器，通过稳定端点组织和路由其能力，借助身份认证、限定作用域的凭据和用户级可见性控制访问，并通过集中日志、活动追踪和健康监控统一运行与管理。
 
@@ -22,21 +23,25 @@ MCPHub 是 AI 客户端与 MCP 服务器之间的统一控制点。一次连接�
 - **官网**: [mcphub.app](https://www.mcphub.app/zh)
 - **文档**: [docs.mcphub.app](https://docs.mcphub.app/)
 - **演示环境**: [demo.mcphub.app](https://demo.mcphub.app/)
+- **企业版（Early Access）**: [MCPHub 企业版](https://www.mcphub.app/zh/pricing) — 管理面 RBAC、企业身份联邦（Entra ID、Keycloak、Casdoor）、完整源码与单组织永久商业许可（一次性 $499）
 
 ## 🚀 功能亮点
 
 ### 一次连接，随处暴露
 
 - **智能路由** ⭐ - 基于向量语义搜索的 AI 工具发现 ([了解更多](https://docs.mcphub.app/zh/features/smart-routing))
+- **代码模式（Code Mode）** - 智能路由的可选功能：模型编写一段 JavaScript，在沙箱中搜索并调用工具，只返回最终结果，减少往返次数和 token 消耗 ([了解更多](https://docs.mcphub.app/zh/features/code-mode))
 - **统一 MCP 网关** - 通过稳定的 MCP 端点暴露所有已连接的服务器，也支持分组和单服务器路由
 - **服务器别名与路由** - 设置别名，并将客户端路由到所有服务器、指定分组、单个服务器或智能路由
 - **SSE / Streamable HTTP / stdio 支持** - 通过支持的传输方式连接本地和远程 MCP 服务器
+- **文件暂存** - 让 stdio 工具接收客户端文件的上传副本，或把结果写出来由 hub 以一次性下载链接提供 ([了解更多](docs/zh/features/file-staging.mdx))
+- **通过 MCP 发布技能** - 按端点发布或暂停 Agent Skills，分组支持原生扩展、MCP 工具和自动兼容 ([了解更多](docs/zh/features/skills.mdx))
 - **热插拔配置** - 无需停机即可添加、移除或更新服务器
 
 ### 管控访问与凭据
 
 - **个人凭据** ⭐ - 一个共享服务器支持每位用户独立绑定密钥，加密保存并隔离 stdio 运行进程（[了解更多](docs/zh/features/per-user-credentials.mdx)）
-- **身份认证与访问控制** - 使用 OAuth 2.0、Bearer Key 以及服务器或分组可见性控制访问权限
+- **身份认证与访问控制** - 使用 OAuth 2.0、Bearer Key、通行密钥以及服务器或分组可见性控制访问权限
 - **OAuth 2.0 支持** ⭐ - 客户端和服务端模式，实现安全认证 ([了解更多](https://docs.mcphub.app/zh/features/oauth))
 - **社交一键登录** - 通过 Better Auth 集成支持 GitHub 和 Google 快捷登录（需启用数据库模式）
 - **服务器与分组管理** - 组织服务器分组，管理可见性，并控制 Tool、Prompt 与 Resource 的暴露范围
@@ -48,6 +53,7 @@ MCPHub 是 AI 客户端与 MCP 服务器之间的统一控制点。一次连接�
 - **Web 控制台** - 通过浏览器管理服务器配置和运行状态
 - **工具结果压缩** - 在返回客户端前透明压缩大型文本工具输出
 - **数据库模式** - 将配置存储在 PostgreSQL 中，适用于生产环境 ([了解更多](https://docs.mcphub.app/zh/configuration/database-configuration))
+- **多副本部署** - 共享 PostgreSQL 配置，明确会话亲和性与故障重连边界 ([部署指南](https://docs.mcphub.app/zh/configuration/replicas))
 - **Docker 就绪** - 容器化部署，开箱即用
 
 ## 🔧 快速开始
@@ -55,7 +61,7 @@ MCPHub 是 AI 客户端与 MCP 服务器之间的统一控制点。一次连接�
 ### 前置条件
 
 - **Docker**（推荐）—— 运行 MCPHub 最快的方式，下面的命令都基于它
-- **Node.js** `>=20.0.0` 和 **pnpm** `10.12.4` —— 仅从源码运行或参与本地开发时需要（见[本地开发](#本地开发)）
+- **Node.js** `>=22.0.0` 和 **pnpm** `10.34.9` —— 仅从源码运行或参与本地开发时需要（见[本地开发](#本地开发)）
 
 ### 使用 Docker 启动
 
@@ -101,6 +107,10 @@ docker run -p 3000:3000 -v ./data:/app/data samanhappy/mcphub
 
 构建选项与 Docker-in-Docker 配置详见 [Docker 部署文档](https://docs.mcphub.app/zh/configuration/docker-setup)。
 
+### 使用个人凭据的部署如何升级
+
+数据库模式需要持久化的 `MCPHUB_CREDENTIAL_ENCRYPTION_KEY` 或已有密钥文件，不再自动生成本地密钥。更换仍可正常使用的容器前，请备份原密钥，并在部署密钥配置中保留相同值。密钥丢失后，仅有数据库备份无法恢复加密凭据。正常部署的升级步骤和升级后无法使用的恢复方法，见[凭据密钥升级与恢复指南](docs/zh/configuration/credential-key-upgrade.mdx)。
+
 ### 访问控制台
 
 打开 `http://localhost:3000`（登录方式见[使用 Docker 启动](#使用-docker-启动)）。也可以预先设置密码：
@@ -126,6 +136,8 @@ http://localhost:3000/mcp/$smart    # 智能路由
 http://localhost:3000/mcp/$smart/{group}  # 智能路由（特定分组）
 ```
 
+设置 `SMART_ROUTING_PATH=my_smart` 后，可使用不含 `$` 的 `/mcp/my_smart` 和 `/mcp/my_smart/{group}`。修改后重启生效，旧 `/mcp/$smart` 地址继续可用；配置了 `BASE_PATH` 时需加在 `/mcp` 前。自定义路径段不能与已有服务器名、分组名或分组 ID 冲突。
+
 > **安全提示**：MCP 端点默认需要身份验证，以避免意外暴露。若需对 MCP 端点开放匿名访问，请在密钥设置中关闭 **启用 Bearer 认证**。**免登录开关**仅影响仪表盘登录。仅建议在受信任环境中使用。
 
 📖 查看 [API 参考](https://docs.mcphub.app/zh/api-reference)了解详细的端点文档。
@@ -139,6 +151,7 @@ http://localhost:3000/mcp/$smart/{group}  # 智能路由（特定分组）
 | [数据库模式](https://docs.mcphub.app/zh/configuration/database-configuration) | PostgreSQL 生产环境配置      |
 | [OAuth](https://docs.mcphub.app/zh/features/oauth)                            | OAuth 2.0 客户端和服务端配置 |
 | [智能路由](https://docs.mcphub.app/zh/features/smart-routing)                 | AI 驱动的工具发现            |
+| [代码模式](https://docs.mcphub.app/zh/features/code-mode)                     | 在 JS 沙箱中编排工具调用        |
 | [CLI 指南](https://docs.mcphub.app/zh/features/cli)                           | 终端管理与工具调用           |
 | [Docker 部署](https://docs.mcphub.app/zh/configuration/docker-setup)          | Docker 部署指南              |
 
@@ -162,17 +175,19 @@ pnpm dev
 - **后端**：Node.js、Express、TypeScript（ESM）
 - **前端**：React、Vite、Tailwind CSS
 - **存储**：默认基于文件的 `mcp_settings.json`；可选 PostgreSQL（TypeORM + pgvector，用于智能路由）
-- **认证**：本地账号使用 JWT + bcrypt；支持 Bearer Key、内置 OAuth 2.0 服务端（`@node-oauth/oauth2-server`），以及可选的 Better Auth（GitHub/Google 一键登录）
+- **认证**：本地账号使用 JWT + bcrypt，并可选用通行密钥（WebAuthn）；支持 Bearer Key、内置 OAuth 2.0 服务端（`@node-oauth/oauth2-server`），以及可选的 Better Auth（GitHub/Google 一键登录）
 - **协议**：Model Context Protocol SDK
 
-## 🏢 生产支持
+## 🏢 MCPHub 企业版
 
-正在生产环境使用 MCPHub？
+MCPHub 开源社区版持续基于 Apache 2.0 免费开放。**MCPHub Enterprise v1.0.0（Early Access）**现已正式上线，采用 **$499 美元一次性买断的组织级永久商业许可**（限单一法人组织内部自托管使用，不限人数、实例数与工具调用量）。
 
-可以直接与维护者合作，解决生产架构、OAuth/OIDC、身份与访问控制、
-凭据管理、审计、Kubernetes 和高可用准备等问题。
+- **管理面 RBAC 与自定义角色**（[文档](https://docs.mcphub.app/zh/features/rbac)）— 按职责委派 MCP 分组管理、提示词/资源/技能维护或审计日志查看权限，无需授予全部超级管理员权限。
+- **企业身份联邦**（[文档](https://docs.mcphub.app/zh/features/identity-federation)）— 支持 OIDC 群组映射（Microsoft Entra ID 参考集成）与 OAuth 2.0 令牌交换（RFC 8693，已在 Keycloak 26.2+ 与 Casdoor v4.32+ 实测验证；Microsoft Entra ID OBO 处于 Beta 阶段）。
+- **完整企业版源码与私有镜像** — 提供可独立构建的企业版源码、多架构私有 GHCR 镜像（`linux/amd64`、`linux/arm64`，含 SBOM 与 `SHA256SUMS`）及 Docker Compose 部署模板。
+- **维护者直连支持** — 覆盖企业版部署相关技术咨询（合理响应，无 SLA；OEM、嵌入式/对外 SaaS 与定制开发另行协商）。
 
-[讨论 Production Pilot →](https://www.mcphub.app/zh/pricing)
+[了解并购买 Early Access →](https://www.mcphub.app/zh/pricing) · [查看企业版路线图 →](https://www.mcphub.app/zh/roadmap) · [申请共创伙伴 →](https://www.mcphub.app/zh/pricing/apply) · [发布公告 →](https://github.com/samanhappy/mcphub/discussions/1829)
 
 ## 👥 贡献指南
 

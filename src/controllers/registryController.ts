@@ -3,6 +3,7 @@ import { ApiResponse } from '../types/index.js';
 import { logger } from '../utils/logger.js';
 
 const REGISTRY_BASE_URL = 'https://registry.modelcontextprotocol.io/v0.1';
+const REGISTRY_TIMEOUT_MS = 8_000;
 
 /**
  * Get all MCP servers from the official registry
@@ -18,11 +19,8 @@ export const getAllRegistryServers = async (req: Request, res: Response): Promis
     if (cursor && typeof cursor === 'string') {
       url.searchParams.append('cursor', cursor);
     }
-    if (limit && typeof limit === 'string') {
-      const limitNum = parseInt(limit, 10);
-      if (!isNaN(limitNum) && limitNum > 0) {
-        url.searchParams.append('limit', limit);
-      }
+    if (typeof limit === 'string' && /^0*[1-9]\d*$/.test(limit)) {
+      url.searchParams.append('limit', limit);
     }
     if (search && typeof search === 'string') {
       url.searchParams.append('search', search);
@@ -32,6 +30,7 @@ export const getAllRegistryServers = async (req: Request, res: Response): Promis
       headers: {
         Accept: 'application/json, application/problem+json',
       },
+      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -63,9 +62,9 @@ export const getAllRegistryServers = async (req: Request, res: Response): Promis
  */
 export const getRegistryServerVersions = async (req: Request, res: Response): Promise<void> => {
   try {
-    const serverName = req.query.serverName as string;
+    const { serverName } = req.query;
 
-    if (!serverName) {
+    if (typeof serverName !== 'string' || !serverName) {
       res.status(400).json({
         success: false,
         message: 'Server name is required',
@@ -78,6 +77,7 @@ export const getRegistryServerVersions = async (req: Request, res: Response): Pr
       headers: {
         Accept: 'application/json, application/problem+json',
       },
+      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -116,10 +116,9 @@ export const getRegistryServerVersions = async (req: Request, res: Response): Pr
  */
 export const getRegistryServerVersion = async (req: Request, res: Response): Promise<void> => {
   try {
-    const serverName = req.query.serverName as string;
-    const version = req.query.version as string;
+    const { serverName, version } = req.query;
 
-    if (!serverName || !version) {
+    if (typeof serverName !== 'string' || !serverName || typeof version !== 'string' || !version) {
       res.status(400).json({
         success: false,
         message: 'Server name and version are required',
@@ -135,6 +134,7 @@ export const getRegistryServerVersion = async (req: Request, res: Response): Pro
         headers: {
           Accept: 'application/json, application/problem+json',
         },
+        signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
       },
     );
 

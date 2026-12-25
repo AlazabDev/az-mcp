@@ -18,9 +18,13 @@ export class GroupDaoDbImpl implements GroupDao {
       id: g.id,
       name: g.name,
       description: g.description,
+      instructions: g.instructions ?? undefined,
+      skillsDelivery: g.skillsDelivery ?? undefined,
+      pluginName: g.pluginName ?? undefined,
       servers: g.servers as any,
       owner: g.owner,
       visibility: g.visibility ?? undefined,
+      sharedWithUserGroups: g.sharedWithUserGroups ?? undefined,
       sharedWithUsers: g.sharedWithUsers ?? undefined,
     }));
   }
@@ -32,9 +36,13 @@ export class GroupDaoDbImpl implements GroupDao {
       id: group.id,
       name: group.name,
       description: group.description,
+      instructions: group.instructions ?? undefined,
+      skillsDelivery: group.skillsDelivery ?? undefined,
+      pluginName: group.pluginName ?? undefined,
       servers: group.servers as any,
       owner: group.owner,
       visibility: group.visibility ?? undefined,
+      sharedWithUserGroups: group.sharedWithUserGroups ?? undefined,
       sharedWithUsers: group.sharedWithUsers ?? undefined,
     };
   }
@@ -43,18 +51,26 @@ export class GroupDaoDbImpl implements GroupDao {
     const group = await this.repository.create({
       name: entity.name,
       description: entity.description,
+      instructions: entity.instructions ?? undefined,
+      skillsDelivery: entity.skillsDelivery ?? undefined,
+      pluginName: entity.pluginName ?? undefined,
       servers: entity.servers as any,
       owner: entity.owner,
       visibility: entity.visibility,
+      sharedWithUserGroups: entity.sharedWithUserGroups,
       sharedWithUsers: entity.sharedWithUsers,
     });
     return {
       id: group.id,
       name: group.name,
       description: group.description,
+      instructions: group.instructions ?? undefined,
+      skillsDelivery: group.skillsDelivery ?? undefined,
+      pluginName: group.pluginName ?? undefined,
       servers: group.servers as any,
       owner: group.owner,
       visibility: group.visibility ?? undefined,
+      sharedWithUserGroups: group.sharedWithUserGroups ?? undefined,
       sharedWithUsers: group.sharedWithUsers ?? undefined,
     };
   }
@@ -63,9 +79,13 @@ export class GroupDaoDbImpl implements GroupDao {
     const group = await this.repository.update(id, {
       name: entity.name,
       description: entity.description,
+      instructions: entity.instructions ?? undefined,
+      skillsDelivery: entity.skillsDelivery ?? undefined,
+      pluginName: entity.pluginName ?? undefined,
       servers: entity.servers as any,
       owner: entity.owner,
       visibility: entity.visibility,
+      sharedWithUserGroups: entity.sharedWithUserGroups,
       sharedWithUsers: entity.sharedWithUsers,
     });
     if (!group) return null;
@@ -73,9 +93,42 @@ export class GroupDaoDbImpl implements GroupDao {
       id: group.id,
       name: group.name,
       description: group.description,
+      instructions: group.instructions ?? undefined,
+      skillsDelivery: group.skillsDelivery ?? undefined,
+      pluginName: group.pluginName ?? undefined,
       servers: group.servers as any,
       owner: group.owner,
       visibility: group.visibility ?? undefined,
+      sharedWithUserGroups: group.sharedWithUserGroups ?? undefined,
+      sharedWithUsers: group.sharedWithUsers ?? undefined,
+    };
+  }
+
+  async updateWithKeyScopes(id: string, entity: Partial<IGroup>): Promise<IGroup | null> {
+    const group = await this.repository.updateWithKeyScopes(id, {
+      name: entity.name,
+      description: entity.description,
+      instructions: entity.instructions ?? undefined,
+      skillsDelivery: entity.skillsDelivery ?? undefined,
+      pluginName: entity.pluginName ?? undefined,
+      servers: entity.servers as any,
+      owner: entity.owner,
+      visibility: entity.visibility,
+      sharedWithUserGroups: entity.sharedWithUserGroups,
+      sharedWithUsers: entity.sharedWithUsers,
+    });
+    if (!group) return null;
+    return {
+      id: group.id,
+      name: group.name,
+      description: group.description,
+      instructions: group.instructions ?? undefined,
+      skillsDelivery: group.skillsDelivery ?? undefined,
+      pluginName: group.pluginName ?? undefined,
+      servers: group.servers as any,
+      owner: group.owner,
+      visibility: group.visibility ?? undefined,
+      sharedWithUserGroups: group.sharedWithUserGroups ?? undefined,
       sharedWithUsers: group.sharedWithUsers ?? undefined,
     };
   }
@@ -98,9 +151,13 @@ export class GroupDaoDbImpl implements GroupDao {
       id: g.id,
       name: g.name,
       description: g.description,
+      instructions: g.instructions ?? undefined,
+      skillsDelivery: g.skillsDelivery ?? undefined,
+      pluginName: g.pluginName ?? undefined,
       servers: g.servers as any,
       owner: g.owner,
       visibility: g.visibility ?? undefined,
+      sharedWithUserGroups: g.sharedWithUserGroups ?? undefined,
       sharedWithUsers: g.sharedWithUsers ?? undefined,
     }));
   }
@@ -115,9 +172,13 @@ export class GroupDaoDbImpl implements GroupDao {
         id: g.id,
         name: g.name,
         description: g.description,
+        instructions: g.instructions ?? undefined,
+        skillsDelivery: g.skillsDelivery ?? undefined,
+        pluginName: g.pluginName ?? undefined,
         servers: g.servers as any,
         owner: g.owner,
         visibility: g.visibility ?? undefined,
+        sharedWithUserGroups: g.sharedWithUserGroups ?? undefined,
         sharedWithUsers: g.sharedWithUsers ?? undefined,
       }));
   }
@@ -163,9 +224,13 @@ export class GroupDaoDbImpl implements GroupDao {
       id: group.id,
       name: group.name,
       description: group.description,
+      instructions: group.instructions ?? undefined,
+      skillsDelivery: group.skillsDelivery ?? undefined,
+      pluginName: group.pluginName ?? undefined,
       servers: group.servers as any,
       owner: group.owner,
       visibility: group.visibility ?? undefined,
+      sharedWithUserGroups: group.sharedWithUserGroups ?? undefined,
       sharedWithUsers: group.sharedWithUsers ?? undefined,
     };
   }

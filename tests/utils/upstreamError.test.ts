@@ -39,12 +39,54 @@ test('bounds diagnostics after removing secrets and preserves network attributio
   expect(failure.message).not.toContain('opaque');
 });
 
+test('redacts the bare value of a header slot with a declared prefix', () => {
+  const failure = createUpstreamRequestError(
+    'sonar',
+    'callTool',
+    new Error('Token=opaque-value rejected; echoed opaque-value'),
+    {
+      credentialTemplate: [{ target: 'headers', name: 'X-Token', prefix: 'Token=' }],
+      headers: { 'X-Token': 'Token=opaque-value' },
+    },
+  );
+  expect(failure.message).toContain('rejected');
+  expect(failure.message).not.toContain('opaque-value');
+});
+
 test('only known connection failures invalidate a runtime', () => {
   expect(isUpstreamConnectionFailure({ code: 'ECONNRESET' })).toBe(true);
   expect(isUpstreamConnectionFailure({ code: 'EPIPE' })).toBe(true);
   expect(isUpstreamConnectionFailure({ code: -32602 })).toBe(false);
   expect(isUpstreamConnectionFailure({ status: 400 })).toBe(false);
   expect(isUpstreamConnectionFailure({ code: 'ETIMEDOUT' })).toBe(false);
+});
+
+test.each([
+  { status: 404, code: 'CLIENT_HTTP_NOT_IMPLEMENTED' },
+  { response: { status: 404 } },
+  { code: 404 },
+  { status: '404' },
+])('invalidates an explicitly missing HTTP session: %j', (metadata) => {
+  const error = Object.assign(
+    new Error(
+      'Error POSTing to endpoint: {"error":{"code":-32001,"message":"Session not found. Please re-initialize by calling initialize without mcp-session-id header."}}',
+    ),
+    metadata,
+  );
+  expect(isUpstreamConnectionFailure(error)).toBe(true);
+});
+
+test.each([
+  { status: 404, message: 'Tool not found' },
+  { status: 404, message: 'Endpoint not found' },
+  { status: 401, message: 'Session not found' },
+  { status: 403, message: 'Session not found' },
+  { status: 500, message: 'Session not found' },
+  { message: 'Session not found' },
+  { code: -32001, message: 'Session not found' },
+  { code: 'ETIMEDOUT', message: 'Session not found' },
+])('does not invalidate unrelated or ambiguous failures: %j', (error) => {
+  expect(isUpstreamConnectionFailure(error)).toBe(false);
 });
 
 test('redacts opaque authorization values even when the scheme is omitted by the upstream', () => {

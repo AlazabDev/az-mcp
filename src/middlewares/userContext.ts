@@ -1,61 +1,71 @@
+import { resolveJwtUser } from '../utils/userSession.js';
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
-import { getSystemConfigDao, getUserDao } from '../dao/index.js';
-import { JWT_SECRET } from '../config/jwt.js';
+import { getSystemConfigDao } from '../dao/index.js';
 import { UserContextService } from '../services/userContextService.js';
-import { IUser } from '../types/index.js';
+import { RequestContextService } from '../services/requestContextService.js';
+import { mapAuthViaToAuthMethod } from '../services/authorization/subjectResolver.js';
+import type { VerifiedActor } from '../services/authorization/types.js';
+import {
+  isForwardAuthToken,
+  resolveForwardAuthRuntimeConfig,
+} from '../services/forwardAuthService.js';
+import { isInboundIdentityRequest } from '../services/inboundIdentity.js';
+import { BearerKey, IUser, SystemConfig } from '../types/index.js';
 import { resolveOAuthUserFromHeaders } from '../utils/oauthBearer.js';
-import { getBearerTokenFromHeaders } from '../utils/bearerAuth.js';
+import { getPublicResourceUrl } from '../utils/protectedResource.js';
+import { getBearerTokenFromHeaders, getForwardAuthTokenFromHeaders } from '../utils/bearerAuth.js';
 import { logger } from '../utils/logger.js';
 
-const resolveJwtUser = (req: Request): IUser | null => {
-  const headerToken = req.header('x-auth-token');
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
-  const token = headerToken || queryToken;
-
-  if (!token) {
+/**
+ * The gateway JWT from a dedicated header, only when forward auth owns it.
+ * It can arrive next to an OAuth token in the bearer header; forward auth takes
+ * precedence, so the transport's bearer auth must pick the user instead of this
+ * middleware resolving the OAuth token first. Any other value in the header is
+ * ignored, as forward auth ignores it.
+ */
+const getDedicatedForwardAuthToken = (
+  req: Request,
+  systemConfig?: SystemConfig | null,
+): string | null => {
+  if (!resolveForwardAuthRuntimeConfig(systemConfig).tokenHeader) {
     return null;
   }
-
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { user?: IUser };
-    return decoded.user || null;
-  } catch {
-    return null;
-  }
+  const token = getForwardAuthTokenFromHeaders(req.headers, systemConfig);
+  return isForwardAuthToken(token, systemConfig) ? token : null;
 };
+
+const hasDelegatedInboundAuth = (req: Request, systemConfig?: SystemConfig | null): boolean =>
+  Boolean(getDedicatedForwardAuthToken(req, systemConfig)) ||
+  isInboundIdentityRequest({
+    headers: req.headers,
+    systemConfig,
+    surface: 'mcp',
+  });
 
 const resolveAuthenticatedUserForSse = async (req: Request): Promise<IUser | null> => {
   const systemConfig = await getSystemConfigDao().get();
-  const oauthUser = await resolveOAuthUserFromHeaders(req.headers, systemConfig);
+  if (hasDelegatedInboundAuth(req, systemConfig)) {
+    return null;
+  }
+
+  const oauthUser = await resolveOAuthUserFromHeaders(
+    req.headers,
+    systemConfig,
+    getPublicResourceUrl(req, systemConfig),
+  );
   if (oauthUser) {
     return oauthUser;
   }
 
-  const bearerToken = getBearerTokenFromHeaders(req.headers, systemConfig);
-  if (bearerToken) {
+  // Bearer and forward-auth tokens are verified by the transport's bearer auth.
+  if (getBearerTokenFromHeaders(req.headers, systemConfig)) {
     return null;
   }
 
-  const jwtUser = resolveJwtUser(req);
-  if (!jwtUser?.username) {
-    return null;
-  }
-
-  const persistedUser = await getUserDao().findByUsername(jwtUser.username);
-  if (persistedUser) {
-    return persistedUser;
-  }
-
-  // No matching user found — check if user management is configured at all.
-  // When no users exist in the system (e.g. smart routing disabled, fresh install),
-  // fall back to trusting the JWT payload rather than hard-denying.
-  const totalUsers = await getUserDao().count();
-  if (totalUsers === 0) {
-    return jwtUser;
-  }
-
-  return null;
+  const headerToken = req.header('x-auth-token');
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
+  const token = headerToken || queryToken;
+  return token ? resolveJwtUser(token) : null;
 };
 
 /**
@@ -69,6 +79,27 @@ export const userContextMiddleware = async (
 ): Promise<void> => {
   try {
     const currentUser = (req as any).user as IUser;
+    const authVia = (req as any).authVia as string | undefined;
+    const bearerKey = (req as any).bearerKey as BearerKey | undefined;
+    const verifiedActor = (req as any).verifiedActor as VerifiedActor | undefined;
+    const requestContextService = RequestContextService.getInstance?.();
+    if (requestContextService?.getRequestContext?.()) {
+      const authMethod = mapAuthViaToAuthMethod(authVia, bearerKey);
+      if (authMethod) {
+        requestContextService.setAuthMethod?.(authMethod);
+      }
+      if (verifiedActor) {
+        requestContextService.setVerifiedActor?.(verifiedActor);
+      }
+      if (bearerKey) {
+        requestContextService.setBearerKeyContext?.(bearerKey.id, bearerKey.name);
+        requestContextService.setKeyKindContext?.(bearerKey.kind ?? 'system');
+      }
+      if (currentUser?.username) {
+        requestContextService.setUsernameContext?.(currentUser.username);
+      }
+      requestContextService.setRouteKind?.('dashboard_api');
+    }
     UserContextService.getInstance().runWithContext(() => {
       if (currentUser) {
         UserContextService.getInstance().setCurrentUser(currentUser);
@@ -93,13 +124,16 @@ export const sseUserContextMiddleware = async (
   try {
     const userContextService = UserContextService.getInstance();
     const username = req.params.user;
-    userContextService.runWithContext(async () => {
+    await userContextService.runWithContext(async () => {
       if (username) {
         const authenticatedUser = await resolveAuthenticatedUserForSse(req);
 
         if (!authenticatedUser) {
           const systemConfig = await getSystemConfigDao().get();
-          if (getBearerTokenFromHeaders(req.headers, systemConfig)) {
+          if (
+            getBearerTokenFromHeaders(req.headers, systemConfig) ||
+            hasDelegatedInboundAuth(req, systemConfig)
+          ) {
             next();
             return;
           }
@@ -123,7 +157,13 @@ export const sseUserContextMiddleware = async (
         logger.log(`User context set for SSE/MCP endpoint: ${username}`);
       } else {
         const systemConfig = await getSystemConfigDao().get();
-        const bearerUser = await resolveOAuthUserFromHeaders(req.headers, systemConfig);
+        const bearerUser = hasDelegatedInboundAuth(req, systemConfig)
+          ? null
+          : await resolveOAuthUserFromHeaders(
+              req.headers,
+              systemConfig,
+              getPublicResourceUrl(req, systemConfig),
+            );
 
         if (bearerUser) {
           userContextService.setCurrentUser(bearerUser);

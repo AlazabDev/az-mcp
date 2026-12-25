@@ -167,18 +167,24 @@ export class VectorEmbeddingRepository extends BaseRepository<VectorEmbedding> {
     threshold = 0.7,
     contentTypes?: string[],
     serverNames?: string[],
+    contentIds?: string[],
+    model?: string,
   ): Promise<Array<{ embedding: VectorEmbedding; similarity: number }>> {
+    if (contentIds?.length === 0) return [];
     const serverScope = serverNames ? this.buildServerScopeFilter(serverNames) : undefined;
     try {
       // Try using vector similarity operator first
       try {
         // Build query with vector operators
+        const similarity = model
+          ? 'CASE WHEN vector_embedding.model = :model THEN 1 - (vector_embedding.embedding <=> :embedding) END'
+          : '1 - (vector_embedding.embedding <=> :embedding)';
         let query = getAppDataSource()
           .createQueryBuilder()
           .select('vector_embedding.*')
-          .addSelect(`1 - (vector_embedding.embedding <=> :embedding) AS similarity`)
+          .addSelect(`${similarity} AS similarity`)
           .from(VectorEmbedding, 'vector_embedding')
-          .where(`1 - (vector_embedding.embedding <=> :embedding) > :threshold`)
+          .where(`${similarity} > :threshold`)
           .orderBy('similarity', 'DESC')
           .limit(limit)
           .setParameter(
@@ -186,6 +192,8 @@ export class VectorEmbeddingRepository extends BaseRepository<VectorEmbedding> {
             Array.isArray(embedding) ? `[${embedding.join(',')}]` : embedding,
           )
           .setParameter('threshold', threshold);
+
+        if (model) query = query.setParameter('model', model);
 
         // Add content type filter if provided
         if (contentTypes && contentTypes.length > 0) {
@@ -198,6 +206,13 @@ export class VectorEmbeddingRepository extends BaseRepository<VectorEmbedding> {
         if (serverScope) {
           query = query.andWhere(serverScope.clause, serverScope.parameters);
         }
+
+        if (contentIds)
+          query = query.andWhere('vector_embedding.content_id IN (:...allowedContentIds)', {
+            allowedContentIds: contentIds,
+          });
+
+        if (model) query = query.andWhere('vector_embedding.model = :model', { model });
 
         // Execute query
         const results = await query.getRawMany();
@@ -230,6 +245,13 @@ export class VectorEmbeddingRepository extends BaseRepository<VectorEmbedding> {
 
         // Limit results
         query = query.take(limit);
+
+        if (contentIds)
+          query = query.andWhere('vector_embedding.content_id IN (:...allowedContentIds)', {
+            allowedContentIds: contentIds,
+          });
+
+        if (model) query = query.andWhere('vector_embedding.model = :model', { model });
 
         // Execute query
         const results = await query.getMany();

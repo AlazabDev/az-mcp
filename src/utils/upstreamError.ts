@@ -1,3 +1,4 @@
+import { personalOAuthContexts } from '../services/personalOAuthService.js';
 import type { ServerConfig } from '../types/index.js';
 import { argumentCredentialBindings } from './credentialTemplate.js';
 import {
@@ -22,12 +23,27 @@ export const createUpstreamRequestError = (
 ): UpstreamRequestError => {
   // Personal values can be opaque strings with no recognizable token shape.
   // Remove them before formatting/truncation, including URL-encoded echoes.
+  const oauth = personalOAuthContexts.get(config)?.config.oauth || config.oauth;
+  const oauthSecrets = [
+    oauth?.accessToken,
+    oauth?.refreshToken,
+    oauth?.clientSecret,
+    oauth?.pendingAuthorization?.codeVerifier,
+  ];
   const secrets = (config.credentialTemplate ?? [])
-    .map((slot) =>
-      slot.target === 'args'
-        ? argumentCredentialBindings.get(config)?.[slot.name]
-        : config[slot.target]?.[slot.name],
-    )
+    .flatMap((slot) => {
+      const value =
+        slot.target === 'args'
+          ? argumentCredentialBindings.get(config)?.[slot.name]
+          : slot.target === 'url'
+            ? config.url
+            : config[slot.target]?.[slot.name];
+      // A declared prefix is not secret; also redact the bare value echoed without it.
+      return slot.prefix && value?.toLowerCase().startsWith(slot.prefix.toLowerCase())
+        ? [value, value.slice(slot.prefix.length)]
+        : [value];
+    })
+    .concat(oauthSecrets)
     .filter((value): value is string => typeof value === 'string' && value.length > 0)
     .flatMap((value) => [value, value.replace(/^(?:Bearer|Basic)\s+/i, '')])
     .flatMap((value) => {
@@ -81,7 +97,23 @@ export const createUpstreamRequestError = (
 
 export const isUpstreamConnectionFailure = (error: unknown): boolean => {
   if (!error || typeof error !== 'object') return false;
-  const code = (error as { code?: unknown }).code;
+  const record = error as {
+    code?: unknown;
+    status?: unknown;
+    response?: { status?: unknown };
+    message?: unknown;
+  };
+  const code = record.code;
+  const status = record.status ?? record.response?.status ?? code;
+  // A missing HTTP session must be initialized again. Mark the personal runtime
+  // disconnected so its next acquisition rebuilds it without replaying this call.
+  if (
+    (status === 404 || status === '404') &&
+    typeof record.message === 'string' &&
+    /\bsession not found\b/i.test(record.message)
+  ) {
+    return true;
+  }
   return (
     typeof code === 'string' && ['ECONNRESET', 'EPIPE', 'ENOTCONN', 'ECONNREFUSED'].includes(code)
   );

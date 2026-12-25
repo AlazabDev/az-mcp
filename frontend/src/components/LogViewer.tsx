@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LogEntry } from '../services/logService';
 import { Button } from './ui/Button';
+import { Switch } from './ui/ToggleGroup';
 import { Badge } from './ui/Badge';
 import { useTranslation } from 'react-i18next';
 
@@ -122,15 +123,17 @@ const LogViewer: React.FC<LogViewerProps> = ({ logs, isLoading = false, error = 
         </div>
 
         <div className="flex items-center gap-2">
-          <label className="flex items-center gap-1 text-sm">
-            <input
-              type="checkbox"
+          <div className="flex items-center gap-1.5 text-sm">
+            <Switch
+              id="logs-auto-scroll"
+              size="compact"
               checked={autoScroll}
-              onChange={() => setAutoScroll(!autoScroll)}
-              className="form-checkbox h-4 w-4"
+              onCheckedChange={setAutoScroll}
             />
-            {t('logs.autoScroll')}
-          </label>
+            <label htmlFor="logs-auto-scroll" className="cursor-pointer select-none">
+              {t('logs.autoScroll')}
+            </label>
+          </div>
           <Button
             variant="outline"
             size="sm"
@@ -145,8 +148,7 @@ const LogViewer: React.FC<LogViewerProps> = ({ logs, isLoading = false, error = 
 
       <div
         ref={logContainerRef}
-        className="flex-grow p-2 overflow-auto bg-card rounded-b-md font-mono text-sm"
-        style={{ maxHeight: 'calc(100vh - 300px)' }}
+        className="flex-grow min-h-0 p-2 overflow-auto bg-card rounded-b-md font-mono text-sm"
       >
         {isLoading ? (
           <div className="flex justify-center items-center h-full">

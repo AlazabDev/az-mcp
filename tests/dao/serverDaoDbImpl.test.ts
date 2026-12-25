@@ -28,6 +28,7 @@ describe('ServerDaoDbImpl', () => {
     const dao = new ServerDaoDbImpl();
 
     mockRepository.create.mockResolvedValue({
+      id: 'stable-server-id',
       name: 'serena',
       type: 'stdio',
       command: 'npx',
@@ -52,6 +53,7 @@ describe('ServerDaoDbImpl', () => {
     );
 
     expect(result.description).toBe('my server note');
+    expect(result.id).toBe('stable-server-id');
   });
 
   it('should persist and map passthroughHeaders field', async () => {
@@ -379,4 +381,187 @@ test('credential templates survive database create, partial update and explicit 
   expect(mockRepository.update).toHaveBeenCalledWith('shared', { credentialTemplate });
   await dao.update('shared', { credentialTemplate: undefined });
   expect(mockRepository.update).toHaveBeenLastCalledWith('shared', { credentialTemplate: null });
+});
+
+it('round-trips the Skills proxy flag and clears it when unset', async () => {
+  jest.clearAllMocks();
+  const dao = new ServerDaoDbImpl();
+  const row = {
+    name: 'remote',
+    type: 'streamable-http' as const,
+    enabled: true,
+    proxySkills: false,
+  };
+  mockRepository.create.mockResolvedValue(row);
+  expect((await dao.create(row)).proxySkills).toBe(false);
+  expect(mockRepository.create).toHaveBeenCalledWith(
+    expect.objectContaining({ proxySkills: false }),
+  );
+  mockRepository.findByName.mockResolvedValue(row);
+  expect((await dao.findById('remote'))?.proxySkills).toBe(false);
+  mockRepository.update.mockResolvedValue({ ...row, proxySkills: null });
+  await dao.update('remote', { proxySkills: undefined });
+  expect(mockRepository.update).toHaveBeenCalledWith('remote', { proxySkills: null });
+});
+
+describe('protocolNegotiation database persistence', () => {
+  beforeEach(() => jest.clearAllMocks());
+  it('round-trips legacy through create, update, read and explicit clearing', async () => {
+    const dao = new ServerDaoDbImpl();
+    const row = {
+      name: 'remote',
+      type: 'streamable-http' as const,
+      enabled: true,
+      protocolNegotiation: 'legacy' as const,
+    };
+    mockRepository.create.mockResolvedValue(row);
+    expect((await dao.create(row)).protocolNegotiation).toBe('legacy');
+    expect(mockRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({ protocolNegotiation: 'legacy' }),
+    );
+    mockRepository.update.mockResolvedValue({ ...row, protocolNegotiation: 'auto' });
+    expect((await dao.update('remote', { protocolNegotiation: 'auto' }))?.protocolNegotiation).toBe(
+      'auto',
+    );
+    expect(mockRepository.update).toHaveBeenCalledWith('remote', { protocolNegotiation: 'auto' });
+    mockRepository.findByName.mockResolvedValue(row);
+    expect((await dao.findById('remote'))?.protocolNegotiation).toBe('legacy');
+    await dao.update('remote', { protocolNegotiation: undefined });
+    expect(mockRepository.update).toHaveBeenLastCalledWith('remote', { protocolNegotiation: null });
+  });
+});
+
+describe('server metadata links database persistence (#1495)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('persists links on create and maps them back', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.create.mockResolvedValue({
+      name: 'mongo',
+      type: 'stdio',
+      command: 'npx',
+      enabled: true,
+      repositoryUrl: 'https://github.com/owner/repo',
+      documentationUrl: 'https://docs.example.com',
+    });
+
+    const result = await dao.create({
+      name: 'mongo',
+      type: 'stdio',
+      command: 'npx',
+      repositoryUrl: 'https://github.com/owner/repo',
+      documentationUrl: 'https://docs.example.com',
+    });
+
+    expect(mockRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'mongo',
+        repositoryUrl: 'https://github.com/owner/repo',
+        documentationUrl: 'https://docs.example.com',
+      }),
+    );
+    expect(result.repositoryUrl).toBe('https://github.com/owner/repo');
+    expect(result.documentationUrl).toBe('https://docs.example.com');
+  });
+
+  it('writes null when a link is cleared and maps a null column to undefined', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.update.mockResolvedValue({
+      name: 'mongo',
+      enabled: true,
+      repositoryUrl: null,
+      documentationUrl: null,
+    });
+
+    const result = await dao.update('mongo', {
+      repositoryUrl: undefined,
+      documentationUrl: undefined,
+    });
+
+    expect(mockRepository.update).toHaveBeenCalledWith('mongo', {
+      repositoryUrl: null,
+      documentationUrl: null,
+    });
+    expect(result?.repositoryUrl).toBeUndefined();
+    expect(result?.documentationUrl).toBeUndefined();
+  });
+
+  it('drops malformed stored links when reading a row', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.findByName.mockResolvedValue({
+      name: 'mongo',
+      type: 'stdio',
+      command: 'npx',
+      enabled: true,
+      repositoryUrl: 'file:///etc/passwd',
+      documentationUrl: '  https://docs.example.com  ',
+    });
+
+    const result = await dao.findById('mongo');
+
+    expect(result?.repositoryUrl).toBeUndefined();
+    expect(result?.documentationUrl).toBe('https://docs.example.com');
+  });
+});
+
+describe('server tags database persistence (#1506)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('persists tags on create and maps them back', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.create.mockResolvedValue({
+      name: 'mongo',
+      type: 'stdio',
+      command: 'npx',
+      enabled: true,
+      tags: ['db', 'test'],
+    });
+
+    const result = await dao.create({
+      name: 'mongo',
+      type: 'stdio',
+      command: 'npx',
+      tags: ['db', 'test'],
+    });
+
+    expect(mockRepository.create).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'mongo', tags: ['db', 'test'] }),
+    );
+    expect(result.tags).toEqual(['db', 'test']);
+  });
+
+  it('writes null when tags are cleared and maps a null column to undefined', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.update.mockResolvedValue({ name: 'mongo', enabled: true, tags: null });
+
+    const result = await dao.update('mongo', { tags: undefined });
+
+    expect(mockRepository.update).toHaveBeenCalledWith('mongo', { tags: null });
+    expect(result?.tags).toBeUndefined();
+  });
+
+  it('drops malformed stored tags when reading a row', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.findByName.mockResolvedValue({
+      name: 'mongo',
+      enabled: true,
+      tags: [123, 'db'],
+    });
+
+    expect((await dao.findById('mongo'))?.tags).toEqual(['db']);
+  });
+
+  it('leaves stored tags untouched when an update does not mention them', async () => {
+    const dao = new ServerDaoDbImpl();
+    mockRepository.update.mockResolvedValue({ name: 'mongo', enabled: false, tags: ['db'] });
+
+    const result = await dao.update('mongo', { enabled: false });
+
+    expect(mockRepository.update).toHaveBeenCalledWith('mongo', { enabled: false });
+    expect(result?.tags).toEqual(['db']);
+  });
 });

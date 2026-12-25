@@ -17,14 +17,15 @@ import {
   itemCostForTool,
   itemCostForPrompt,
   itemCostForResource,
-  countTokens,
+  countDefinitionTokens,
   serializeToolDefinition,
 } from '../utils/tokenCost.js';
 import { getServersInfo } from './mcpService.js';
+import { applyHiddenParams } from '../utils/toolConfig.js';
 import { getNameSeparator } from '../config/index.js';
 import { getAllGroups, normalizeGroupServers } from './groupService.js';
 import { getSmartRoutingConfig } from '../utils/smartRouting.js';
-import { getSmartRoutingMetaToolDefinitions } from './smartRoutingService.js';
+import { getSmartRoutingMetaToolDefinitionsPair } from './smartRoutingService.js';
 
 const isConnected = (info: ServerInfo): boolean =>
   info.status === 'connected' && info.enabled !== false;
@@ -39,7 +40,8 @@ export async function serverCostFromInfo(info: ServerInfo): Promise<ServerCost> 
   // Tools and prompts carry an explicit `enabled` boolean set by getServersInfo.
   // Count all three kinds concurrently rather than awaiting each batch in sequence.
   const [tools, prompts, resources] = await Promise.all([
-    Promise.all((info.tools ?? []).map((t) => itemCostForTool(t))),
+    // Cost what a model receives: hidden parameters are not in the schema it sees
+    Promise.all((info.tools ?? []).map((t) => itemCostForTool(applyHiddenParams(t, t)))),
     Promise.all((info.prompts ?? []).map((p) => itemCostForPrompt(p))),
     Promise.all((info.resources ?? []).map((r) => itemCostForResource(r))),
   ]);
@@ -82,7 +84,7 @@ const smartRoutingCostFor = async (
   const sumCost = async (tools: any[]): Promise<number> => {
     const counts = await Promise.all(
       tools.map((t) =>
-        countTokens(
+        countDefinitionTokens(
           serializeToolDefinition({
             name: t.name,
             description: t.description,
@@ -93,10 +95,8 @@ const smartRoutingCostFor = async (
     );
     return counts.reduce((a, b) => a + b, 0);
   };
-  const [baseTools, pdTools] = await Promise.all([
-    getSmartRoutingMetaToolDefinitions(ref, false),
-    getSmartRoutingMetaToolDefinitions(ref, true),
-  ]);
+  const { base: baseTools, progressiveDisclosure: pdTools } =
+    await getSmartRoutingMetaToolDefinitionsPair(ref);
   return {
     base: (await sumCost(baseTools)) + pinnedCost,
     progressiveDisclosure: (await sumCost(pdTools)) + pinnedCost,

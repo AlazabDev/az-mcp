@@ -127,12 +127,34 @@ describe('truncateToTokenLimit – OpenAI branch (gpt-tokenizer)', () => {
     const result = await truncateToTokenLimit(longText, maxTokens, 'text-embedding-3-small');
 
     // Re-encode the truncated result to verify token count
-    const { encode } = await import('gpt-tokenizer');
+    const { encode } = await import('gpt-tokenizer/encoding/cl100k_base');
     const tokenCount = encode(result).length;
 
     expect(tokenCount).toBeLessThanOrEqual(maxTokens);
     // Should be as close to maxTokens as possible (not under-truncated)
     expect(tokenCount).toBeGreaterThan(maxTokens - 5);
+  });
+
+  it.each(['text-embedding-3-small', 'text-embedding-3-large', 'text-embedding-ada-002'])(
+    'uses cl100k_base to truncate CJK text for %s',
+    async (model) => {
+      const { encode } = await import('gpt-tokenizer/encoding/cl100k_base');
+      const text = '你好世界'.repeat(50);
+      const maxTokens = 50;
+
+      expect(encode(text).length).toBeGreaterThan(maxTokens);
+
+      const result = await truncateToTokenLimit(text, maxTokens, model);
+
+      expect(encode(result).length).toBe(maxTokens);
+      expect(text.startsWith(result)).toBe(true);
+    },
+  );
+
+  it('counts literal special token markers as ordinary embedding text', async () => {
+    const text = 'Example: <|endoftext|>';
+    expect(await truncateToTokenLimit(text, 32, 'text-embedding-3-small')).toBe(text);
+    expect(await truncateToTokenLimit(text, 3, 'text-embedding-3-small')).toBe('Example: <|');
   });
 
   it('(d) does not modify a short text in the OpenAI branch', async () => {
@@ -243,6 +265,20 @@ describe('truncateToTokenLimit – Gemini branch (mocked API)', () => {
     expect(countTokensMock.mock.calls.length).toBeLessThan(20);
   });
 
+  it('(c) binary search does not split a surrogate pair at the cut', async () => {
+    const maxTokens = 10;
+    // The 10th and 11th UTF-16 code units are the two halves of one emoji.
+    const text = 'a'.repeat(9) + '\u{1F600}' + 'b'.repeat(40);
+    countTokensMock.mockImplementation(({ contents }: { contents: string }) =>
+      Promise.resolve({ totalTokens: contents.length }),
+    );
+
+    const { truncateToTokenLimit: truncate } = await import('../../src/utils/tokenTruncation.js');
+    const result = await truncate(text, maxTokens, 'gemini-embedding-001', 'mock-api-key');
+
+    expect(result).toBe('a'.repeat(9));
+  });
+
   it('(c) falls back to heuristic when no API key is provided', async () => {
     const maxTokens = 10;
     // 60 chars > maxTokens * 2 (20) — bypasses pre-filter
@@ -279,6 +315,21 @@ describe('truncateToTokenLimit – unknown model heuristic fallback', () => {
     const longText = 'a'.repeat(1000);
     const result = await truncateToTokenLimit(longText, maxTokens, 'totally-unknown-model');
     expect(result.length).toBeLessThanOrEqual(maxTokens * 3);
+  });
+
+  it('(e) does not split a surrogate pair at the character limit', async () => {
+    const maxTokens = 10;
+    // 29 ASCII chars, then emoji whose halves straddle the 30-char limit.
+    const text = 'a'.repeat(29) + '\u{1F600}'.repeat(20);
+    const result = await truncateToTokenLimit(text, maxTokens, 'totally-unknown-model');
+    expect(result).toBe('a'.repeat(29));
+  });
+
+  it('(e) keeps a whole surrogate pair that ends exactly at the limit', async () => {
+    const maxTokens = 10;
+    const text = 'a'.repeat(28) + '\u{1F600}' + 'b'.repeat(20);
+    const result = await truncateToTokenLimit(text, maxTokens, 'totally-unknown-model');
+    expect(result).toBe('a'.repeat(28) + '\u{1F600}');
   });
 
   it('(e) short text under heuristic limit is returned unchanged', async () => {
@@ -377,7 +428,7 @@ describe('truncateToTokenLimit – model limit validation', () => {
 
     const result = await truncateToTokenLimit(hugeText, maxTokens, 'text-embedding-3-small');
 
-    const { encode } = await import('gpt-tokenizer');
+    const { encode } = await import('gpt-tokenizer/encoding/cl100k_base');
     const tokenCount = encode(result).length;
 
     // Must be within model limit
@@ -417,7 +468,7 @@ describe('truncateToTokenLimit – large text handling', () => {
 
     const result = await truncateToTokenLimit(largeText, maxTokens, 'text-embedding-3-small');
 
-    const { encode } = await import('gpt-tokenizer');
+    const { encode } = await import('gpt-tokenizer/encoding/cl100k_base');
     const tokenCount = encode(result).length;
 
     expect(tokenCount).toBeLessThanOrEqual(maxTokens);
@@ -500,6 +551,33 @@ describe('truncateToTokenLimit – HF pre-filter skips download for short text',
 
     // Pre-filter must not have skipped: the tokenizer was downloaded and used
     expect(fetchMock).toHaveBeenCalled();
+  });
+});
+
+describe('truncateToTokenLimit – HF truncation leaves room for special tokens', () => {
+  it('keeps the result within maxTokens once <s> and </s> are added back', async () => {
+    // Like XLM-RoBERTa (bge-m3), this tokenizer wraps every input with <s> (0)
+    // and </s> (2) unless add_special_tokens is false; one id per character.
+    const encode = (text: string, options?: { add_special_tokens?: boolean }) => {
+      const content = Array.from(text, (ch) => ch.charCodeAt(0));
+      return {
+        ids: new Int32Array(options?.add_special_tokens === false ? content : [0, ...content, 2]),
+      };
+    };
+    mockTokenizerModule({
+      encode,
+      decode: (ids) =>
+        String.fromCharCode(...Array.from(ids, Number).filter((id) => id !== 0 && id !== 2)),
+    });
+    global.fetch = jest.fn(async () => createFetchResponse({})) as typeof global.fetch;
+
+    const { truncateToTokenLimit: truncate } = await import('../../src/utils/tokenTruncation.js');
+    const maxTokens = 6;
+    const result = await truncate('abcdefghij', maxTokens, 'BAAI/bge-m3');
+
+    // The embedding call encodes the result again, special tokens included.
+    expect(encode(result).ids.length).toBeLessThanOrEqual(maxTokens);
+    expect(result).toBe('abcd');
   });
 });
 

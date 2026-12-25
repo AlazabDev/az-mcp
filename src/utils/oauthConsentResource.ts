@@ -1,10 +1,20 @@
+import { normalizeBasePath } from './basePath.js';
+import { normalizeSmartRoutingGroup } from './smartRoutingPath.js';
+
 /**
  * Human-readable description of an RFC 8707 `resource` URI for the OAuth
  * consent screen. The resource tells the user which MCPHub target the client
  * is asking to access (e.g. the aggregated `/mcp` endpoint or a single server
  * behind `/mcp/{name}`).
  */
-export type ResourceTargetKind = 'all' | 'smart' | 'target' | 'server' | 'group' | 'unknown';
+export type ResourceTargetKind =
+  | 'all'
+  | 'smart'
+  | 'target'
+  | 'server'
+  | 'group'
+  | 'admin'
+  | 'unknown';
 
 export interface ResourceTarget {
   /** The raw `resource` URI as sent by the client. */
@@ -14,6 +24,8 @@ export interface ResourceTarget {
   kind: ResourceTargetKind;
   /** Target name for `/mcp/{name}` resources (e.g. a server or group name). */
   name?: string;
+  /** Optional user prefix for `/{user}/mcp/{name}` resources. */
+  user?: string;
 }
 
 /**
@@ -25,6 +37,7 @@ export interface ResourceTarget {
  * - `/` or `/mcp` (the aggregate endpoint) -> `all`
  * - `/mcp/$smart` (smart routing) -> `smart`
  * - `/mcp/{name}` -> `target` (caller may resolve to `server`/`group`)
+ * - `/mcp-admin` (the admin MCP endpoint) -> `admin`
  * - anything else -> `unknown`
  */
 export function parseResourceTarget(raw: string): ResourceTarget {
@@ -41,15 +54,35 @@ export function parseResourceTarget(raw: string): ResourceTarget {
   let clean = pathname;
   while (clean.endsWith('/')) clean = clean.slice(0, -1);
 
-  if (!clean || clean === '/mcp') {
+  const basePath = normalizeBasePath(process.env.BASE_PATH);
+  const routePath =
+    basePath && (clean === basePath || clean.startsWith(`${basePath}/`))
+      ? clean.slice(basePath.length)
+      : clean;
+
+  if (!routePath || routePath === '/mcp') {
     return { raw, path: clean, kind: 'all' };
   }
+  if (routePath === '/mcp-admin') {
+    // The admin MCP endpoint (ADR 0007): the consent screen must make the
+    // elevated access explicit, since no dedicated OAuth scope marks it.
+    return { raw, path: clean, kind: 'admin' };
+  }
 
-  if (clean === '/mcp/$smart') {
+  const transportMatch =
+    routePath.match(/^\/mcp\/(.+)$/) ?? routePath.match(/^\/[^/]+\/mcp\/(.+)$/);
+  let group = transportMatch?.[1];
+  try {
+    if (group) group = decodeURIComponent(group);
+  } catch {
+    // Keep malformed encodings unchanged for best-effort display.
+  }
+  const normalizedGroup = normalizeSmartRoutingGroup(group);
+  if (normalizedGroup === '$smart' || normalizedGroup?.startsWith('$smart/')) {
     return { raw, path: clean, kind: 'smart' };
   }
 
-  const mcpMatch = clean.match(/^\/mcp\/([^/]+)$/);
+  const mcpMatch = routePath.match(/^\/(?:mcp|sse)\/([^/]+)$/);
   if (mcpMatch) {
     let name = mcpMatch[1];
     try {
@@ -58,6 +91,23 @@ export function parseResourceTarget(raw: string): ResourceTarget {
       // Leave the raw name as-is if it is not valid percent-encoding.
     }
     return { raw, path: clean, kind: 'target', name };
+  }
+
+  const scopedMatch = routePath.match(/^\/([^/]+)\/(?:mcp|sse)\/([^/]+)$/);
+  if (scopedMatch) {
+    let user = scopedMatch[1];
+    let name = scopedMatch[2];
+    try {
+      user = decodeURIComponent(user);
+    } catch {
+      // Leave raw user segment unchanged if not valid percent-encoding.
+    }
+    try {
+      name = decodeURIComponent(name);
+    } catch {
+      // Leave the raw name as-is if it is not valid percent-encoding.
+    }
+    return { raw, path: clean, kind: 'target', name, user };
   }
 
   return { raw, path: clean, kind: 'unknown' };

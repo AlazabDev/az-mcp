@@ -1,7 +1,25 @@
+import { requireAdmin } from '../utils/requireAdmin.js';
+import { marketplacePluginName, validPluginName } from '../utils/marketplaceBase.js';
+import { isSkillsDeliveryMode, SKILLS_DELIVERY_MODES } from '../types/hostedSkill.js';
+import { getSmartRoutingNameError } from '../utils/smartRoutingPath.js';
 import { getGroupDao, getUserDao } from '../dao/index.js';
-import { validateGroupAccess } from '../utils/groupAccess.js';
+import { listAvailableUserGroupNames } from '../services/userGroupService.js';
+import { getGroupNameError, validateGroupAccess } from '../utils/groupAccess.js';
 import { Request, Response } from 'express';
 import { logger } from '../utils/logger.js';
+import { recordAuditEvent } from '../services/auditService.js';
+
+const GROUP_AUDIT_FIELDS = new Set([
+  'name',
+  'description',
+  'instructions',
+  'skillsDelivery',
+  'pluginName',
+  'servers',
+  'visibility',
+  'sharedWithUsers',
+  'sharedWithUserGroups',
+]);
 import {
   ApiResponse,
   IGroup,
@@ -34,6 +52,9 @@ const isValidCapabilitySelection = (value: unknown): boolean => {
   );
 };
 
+const isValidPreserveToolNames = (value: unknown): boolean =>
+  value === undefined || typeof value === 'boolean';
+
 const isValidServerAlias = (value: unknown): boolean => {
   return value === undefined || typeof value === 'string';
 };
@@ -45,6 +66,8 @@ const isValidPinnedTools = (value: unknown): boolean => {
 };
 
 const PINNED_TOOLS_MESSAGE = 'Server pinnedTools must be an array of tool names';
+
+const trimGroupName = <T>(name: T): T => (typeof name === 'string' ? (name.trim() as T) : name);
 
 const validateGroupServersConfig = (servers: unknown): string | null => {
   if (servers === undefined) {
@@ -70,6 +93,10 @@ const validateGroupServersConfig = (servers: unknown): string | null => {
       return 'Server configuration must have a name property';
     }
 
+    if (!isValidPreserveToolNames(serverConfig.preserveToolNames)) {
+      return 'Server preserveToolNames must be a boolean when provided';
+    }
+
     if (!isValidServerAlias(serverConfig.alias)) {
       return 'Server alias must be a string when provided';
     }
@@ -91,6 +118,17 @@ const validateGroupServersConfig = (servers: unknown): string | null => {
 };
 
 // Get all groups
+const getInstructionsError = (instructions: unknown): string | undefined =>
+  instructions !== undefined && typeof instructions !== 'string'
+    ? 'Group instructions must be a string'
+    : undefined;
+
+const getSkillsDeliveryError = (skillsDelivery: unknown): string | undefined =>
+  skillsDelivery !== undefined &&
+  !isSkillsDeliveryMode(skillsDelivery)
+    ? `Group skillsDelivery must be one of: ${SKILLS_DELIVERY_MODES.join(', ')}`
+    : undefined;
+
 export const getGroups = async (_: Request, res: Response): Promise<void> => {
   try {
     const groups = await getAllGroups();
@@ -144,17 +182,35 @@ export const getGroup = async (req: Request, res: Response): Promise<void> => {
 // Create a new group
 export const createNewGroup = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { name, description, servers, visibility, sharedWithUsers } = req.body;
-    const accessError = validateGroupAccess({ visibility, sharedWithUsers });
+    const {
+      description,
+      instructions,
+      skillsDelivery,
+      servers,
+      visibility,
+      sharedWithUsers,
+      sharedWithUserGroups,
+    } = req.body;
+    const name = trimGroupName(req.body.name);
+    const accessError =
+      getSmartRoutingNameError(name) ||
+      validateGroupAccess({ visibility, sharedWithUsers, sharedWithUserGroups }) ||
+      getInstructionsError(instructions) ||
+      getSkillsDeliveryError(skillsDelivery);
     if (accessError) {
       res.status(400).json({ success: false, message: accessError });
       return;
     }
-    if (!name) {
+    if (name === undefined || name === null) {
       res.status(400).json({
         success: false,
         message: 'Group name is required',
       });
+      return;
+    }
+    const nameError = getGroupNameError(name);
+    if (nameError) {
+      res.status(400).json({ success: false, message: nameError });
       return;
     }
 
@@ -175,6 +231,9 @@ export const createNewGroup = async (req: Request, res: Response): Promise<void>
     const newGroup = await createGroup(name, description, serverList, owner, {
       visibility,
       sharedWithUsers,
+      sharedWithUserGroups,
+      instructions,
+      skillsDelivery,
     });
     if (!newGroup) {
       res.status(400).json({
@@ -183,6 +242,18 @@ export const createNewGroup = async (req: Request, res: Response): Promise<void>
       });
       return;
     }
+
+    await recordAuditEvent(req, {
+      action: 'group.create',
+      targetType: 'group',
+      targetId: newGroup.id,
+      changedFields: Object.keys(req.body ?? {}),
+      changedFieldAllowlist: GROUP_AUDIT_FIELDS,
+      detail: {
+        groupName: newGroup.name,
+        serverCount: newGroup.servers?.length ?? 0,
+      },
+    });
 
     const response: ApiResponse = {
       success: true,
@@ -222,53 +293,33 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
 
     // Helper function to validate a single group configuration
     const validateGroupConfig = (group: AddGroupRequest): { valid: boolean; message?: string } => {
-      if (!group.name || typeof group.name !== 'string') {
-        return { valid: false, message: 'Group name is required and must be a string' };
+      if (group.name === undefined || group.name === null) {
+        return { valid: false, message: 'Group name is required' };
+      }
+      const nameError = getGroupNameError(group.name);
+      if (nameError) {
+        return { valid: false, message: nameError };
       }
 
       if (group.description !== undefined && typeof group.description !== 'string') {
         return { valid: false, message: 'Group description must be a string' };
       }
 
-      if (group.servers !== undefined && !Array.isArray(group.servers)) {
-        return { valid: false, message: 'Group servers must be an array' };
+      const instructionsError = getInstructionsError(group.instructions);
+      if (instructionsError) {
+        return { valid: false, message: instructionsError };
       }
 
-      // Validate server configurations if provided in new format
-      if (group.servers) {
-        for (const server of group.servers) {
-          if (typeof server === 'object' && server !== null) {
-            if (!server.name || typeof server.name !== 'string') {
-              return {
-                valid: false,
-                message: 'Server configuration must have a name property',
-              };
-            }
+      const skillsDeliveryError = getSkillsDeliveryError(group.skillsDelivery);
+      if (skillsDeliveryError) {
+        return { valid: false, message: skillsDeliveryError };
+      }
 
-            if (!isValidServerAlias(server.alias)) {
-              return {
-                valid: false,
-                message: 'Server alias must be a string when provided',
-              };
-            }
-
-            if (!isValidPinnedTools(server.pinnedTools)) {
-              return { valid: false, message: PINNED_TOOLS_MESSAGE };
-            }
-
-            if (
-              !isValidCapabilitySelection(server.tools) ||
-              !isValidCapabilitySelection(server.prompts) ||
-              !isValidCapabilitySelection(server.resources)
-            ) {
-              return {
-                valid: false,
-                message:
-                  'Server tools, prompts, and resources must each be "all" or an array of names',
-              };
-            }
-          }
-        }
+      // Same entry rules as a single create, so a null or non-object server
+      // entry is rejected instead of failing later as a misleading error.
+      const serversError = validateGroupServersConfig(group.servers);
+      if (serversError) {
+        return { valid: false, message: serversError };
       }
 
       return { valid: true };
@@ -276,6 +327,7 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
 
     // Process each group
     const results: BatchGroupResult[] = [];
+    const createdIds: string[] = [];
     let successCount = 0;
     let failureCount = 0;
 
@@ -283,11 +335,30 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
     const currentUser = (req as any).user;
     const defaultOwner = currentUser?.username || 'admin';
 
-    for (const groupData of groups) {
-      const { name, description, servers, visibility, sharedWithUsers } = groupData;
+    for (const rawGroupData of groups as unknown[]) {
+      // Report a null or non-object entry as a failed item instead of throwing,
+      // which would answer 500 for the whole batch.
+      if (!rawGroupData || typeof rawGroupData !== 'object' || Array.isArray(rawGroupData)) {
+        results.push({ name: 'unknown', success: false, message: 'Group entry must be an object' });
+        failureCount++;
+        continue;
+      }
+      const groupEntry = rawGroupData as AddGroupRequest;
+      const groupData = { ...groupEntry, name: trimGroupName(groupEntry.name) };
+      const {
+        name,
+        description,
+        instructions,
+        skillsDelivery,
+        servers,
+        visibility,
+        sharedWithUsers,
+        sharedWithUserGroups,
+      } = groupData;
 
       // Validate group configuration
-      const accessError = validateGroupAccess(groupData);
+      const accessError =
+        getSmartRoutingNameError(groupData.name) || validateGroupAccess(groupData);
       const validation = accessError
         ? { valid: false, message: accessError }
         : validateGroupConfig(groupData);
@@ -306,6 +377,9 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
         const newGroup = await createGroup(name, description, serverList, defaultOwner, {
           visibility,
           sharedWithUsers,
+          sharedWithUserGroups,
+          instructions,
+          skillsDelivery,
         });
 
         if (newGroup) {
@@ -314,6 +388,7 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
             success: true,
             message: 'Group created successfully',
           });
+          createdIds.push(newGroup.id);
           successCount++;
         } else {
           results.push({
@@ -341,6 +416,19 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
       results,
     };
 
+    if (createdIds.length > 0) {
+      await recordAuditEvent(req, {
+        action: 'group.batch_create',
+        targetType: 'group',
+        targetId: 'batch',
+        detail: {
+          count: createdIds.length,
+          targetIds: createdIds,
+          skippedCount: failureCount,
+        },
+      });
+    }
+
     // Use 207 Multi-Status if there were partial failures, 200 if all succeeded
     const statusCode = failureCount > 0 && successCount > 0 ? 207 : successCount > 0 ? 200 : 400;
     res.status(statusCode).json(response);
@@ -357,8 +445,22 @@ export const batchCreateGroups = async (req: Request, res: Response): Promise<vo
 export const updateExistingGroup = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { name, description, servers, visibility, sharedWithUsers } = req.body;
-    const accessError = validateGroupAccess({ visibility, sharedWithUsers });
+    const {
+      description,
+      instructions,
+      skillsDelivery,
+      servers,
+      visibility,
+      sharedWithUsers,
+      sharedWithUserGroups,
+    } = req.body;
+    const name = trimGroupName(req.body.name);
+    const accessError =
+      getSmartRoutingNameError(name) ||
+      validateGroupAccess({ visibility, sharedWithUsers, sharedWithUserGroups }) ||
+      getInstructionsError(instructions) ||
+      getSkillsDeliveryError(skillsDelivery) ||
+      (name !== undefined ? getGroupNameError(name) : undefined);
     if (accessError) {
       res.status(400).json({ success: false, message: accessError });
       return;
@@ -373,13 +475,33 @@ export const updateExistingGroup = async (req: Request, res: Response): Promise<
 
     // Allow updating servers along with other fields
     const updateData: Partial<IGroup> = {};
+    const { pluginName } = req.body;
+    if (pluginName !== undefined) {
+      if (!(await requireAdmin(req, res))) return;
+      if (!validPluginName(pluginName)) {
+        res.status(400).json({ success: false, message: 'Invalid plugin name' });
+        return;
+      }
+      const groups = await getGroupDao().findAll();
+      if (groups.some((g) => g.id !== id && marketplacePluginName(g) === pluginName)) {
+        res.status(409).json({ success: false, message: 'Plugin name already in use' });
+        return;
+      }
+      updateData.pluginName = pluginName;
+    }
     if (visibility !== undefined) updateData.visibility = visibility;
+    if (sharedWithUserGroups !== undefined)
+      updateData.sharedWithUserGroups = [
+        ...new Set<string>(sharedWithUserGroups.map((name: string) => name.trim())),
+      ];
     if (sharedWithUsers !== undefined)
       updateData.sharedWithUsers = [
         ...new Set<string>(sharedWithUsers.map((name: string) => name.trim())),
       ];
     if (name !== undefined) updateData.name = name;
     if (description !== undefined) updateData.description = description;
+    if (instructions !== undefined) updateData.instructions = instructions;
+    if (skillsDelivery !== undefined) updateData.skillsDelivery = skillsDelivery;
     if (servers !== undefined) {
       const validationError = validateGroupServersConfig(servers);
       if (validationError) {
@@ -396,7 +518,7 @@ export const updateExistingGroup = async (req: Request, res: Response): Promise<
       res.status(400).json({
         success: false,
         message:
-          'At least one field (name, description, servers, visibility, or sharedWithUsers) is required to update',
+          'At least one field (name, description, instructions, skillsDelivery, servers, visibility, or sharedWithUsers) is required to update',
       });
       return;
     }
@@ -409,6 +531,17 @@ export const updateExistingGroup = async (req: Request, res: Response): Promise<
       });
       return;
     }
+
+    await recordAuditEvent(req, {
+      action: 'group.update',
+      targetType: 'group',
+      targetId: updatedGroup.id,
+      changedFields: Object.keys(updateData),
+      changedFieldAllowlist: GROUP_AUDIT_FIELDS,
+      detail: {
+        groupName: updatedGroup.name,
+      },
+    });
 
     const response: ApiResponse = {
       success: true,
@@ -456,6 +589,16 @@ export const updateGroupServersBatch = async (req: Request, res: Response): Prom
           });
           return;
         }
+        if (!isValidPreserveToolNames(server.preserveToolNames)) {
+          res
+            .status(400)
+            .json({
+              success: false,
+              message: 'Server preserveToolNames must be a boolean when provided',
+            });
+          return;
+        }
+
         if (!isValidServerAlias(server.alias)) {
           res.status(400).json({
             success: false,
@@ -490,6 +633,18 @@ export const updateGroupServersBatch = async (req: Request, res: Response): Prom
       return;
     }
 
+    await recordAuditEvent(req, {
+      action: 'group.servers.update',
+      targetType: 'group',
+      targetId: updatedGroup.id,
+      changedFields: ['servers'],
+      changedFieldAllowlist: GROUP_AUDIT_FIELDS,
+      detail: {
+        groupName: updatedGroup.name,
+        serverCount: servers.length,
+      },
+    });
+
     const response: ApiResponse = {
       success: true,
       data: await presentGroup(updatedGroup),
@@ -516,6 +671,7 @@ export const deleteExistingGroup = async (req: Request, res: Response): Promise<
       return;
     }
 
+    const existingGroup = await getGroupByIdOrName(id);
     const success = await deleteGroup(id);
     if (!success) {
       res.status(404).json({
@@ -524,6 +680,13 @@ export const deleteExistingGroup = async (req: Request, res: Response): Promise<
       });
       return;
     }
+
+    await recordAuditEvent(req, {
+      action: 'group.delete',
+      targetType: 'group',
+      targetId: existingGroup?.id ?? id,
+      detail: existingGroup?.name ? { groupName: existingGroup.name } : undefined,
+    });
 
     res.json({
       success: true,
@@ -567,6 +730,18 @@ export const addServerToExistingGroup = async (req: Request, res: Response): Pro
       return;
     }
 
+    await recordAuditEvent(req, {
+      action: 'group.server.add',
+      targetType: 'group',
+      targetId: updatedGroup.id,
+      changedFields: ['servers'],
+      changedFieldAllowlist: GROUP_AUDIT_FIELDS,
+      detail: {
+        groupName: updatedGroup.name,
+        serverName,
+      },
+    });
+
     const response: ApiResponse = {
       success: true,
       data: await presentGroup(updatedGroup),
@@ -601,6 +776,18 @@ export const removeServerFromExistingGroup = async (req: Request, res: Response)
       });
       return;
     }
+
+    await recordAuditEvent(req, {
+      action: 'group.server.remove',
+      targetType: 'group',
+      targetId: updatedGroup.id,
+      changedFields: ['servers'],
+      changedFieldAllowlist: GROUP_AUDIT_FIELDS,
+      detail: {
+        groupName: updatedGroup.name,
+        serverName,
+      },
+    });
 
     const response: ApiResponse = {
       success: true,
@@ -745,6 +932,18 @@ export const updateGroupServerTools = async (req: Request, res: Response): Promi
       return;
     }
 
+    await recordAuditEvent(req, {
+      action: 'group.server.tools.update',
+      targetType: 'group',
+      targetId: updatedGroup.id,
+      changedFields: ['servers'],
+      changedFieldAllowlist: GROUP_AUDIT_FIELDS,
+      detail: {
+        groupName: updatedGroup.name,
+        serverName,
+      },
+    });
+
     const response: ApiResponse = {
       success: true,
       data: await presentGroup(updatedGroup),
@@ -767,9 +966,13 @@ export const getGroupShareCandidates = async (req: Request, res: Response): Prom
       res.status(404).json({ success: false, message: 'Group not found' });
       return;
     }
-    const users = await getUserDao().findAll();
+    const [users, userGroups] = await Promise.all([
+      getUserDao().findAll(),
+      listAvailableUserGroupNames(),
+    ]);
     res.json({
       success: true,
+      userGroups,
       data: users
         .map((user) => user.username)
         .filter((username) => username !== group.owner)

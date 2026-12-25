@@ -1,11 +1,37 @@
 import express from 'express';
+import { warnMissingToolPolicyReferences } from './services/toolPolicyDiagnostics.js';
+import {
+  smartRoutingPathMiddleware,
+  assertSmartRoutingNameAvailable,
+} from './utils/smartRoutingPath.js';
+import { getBearerKeyDao, getGroupDao, getServerDao } from './dao/DaoFactory.js';
 import cors, { type CorsOptions } from 'cors';
 import config, { isWebDisabled } from './config/index.js';
 import path from 'path';
 import fs from 'fs';
-import { initUpstreamServers, connected, cleanupAllServers } from './services/mcpService.js';
+import {
+  initUpstreamServers,
+  connected,
+  cleanupAllServers,
+  drainStdioTerminations,
+  reconcileReplicaServers,
+  STDIO_TERMINATION_DRAIN_BUDGET_MS,
+} from './services/mcpService.js';
+import { startReplicaSync, stopReplicaSync } from './services/replicaService.js';
+import {
+  closeLoginAuditPool,
+  startAuditRetentionScheduler,
+  stopAuditRetentionScheduler,
+} from './services/auditService.js';
+import { replicaRequestContext } from './middlewares/replicaConfig.js';
+import { isReplicaMode } from './utils/replicaMode.js';
 import { initMiddlewares } from './middlewares/index.js';
 import { initRoutes } from './routes/index.js';
+import {
+  getFileStagingSettings,
+  getStagingStateStore,
+  isStagingRuntimeSupported,
+} from './services/fileStaging/settings.js';
 import { initI18n } from './utils/i18n.js';
 import {
   handleSseConnection,
@@ -14,6 +40,7 @@ import {
   handleMcpOtherRequest,
   closeModernMcpHandler,
 } from './services/sseService.js';
+import { ensureUserGroupsBackfilled } from './services/userGroupService.js';
 import { initializeDefaultUser } from './models/User.js';
 import { sseUserContextMiddleware } from './middlewares/userContext.js';
 import { findPackageRoot } from './utils/path.js';
@@ -28,7 +55,11 @@ import http from 'http';
 import type { Socket } from 'net';
 import { mcpConnectionRateLimiter, spaPageRateLimiter } from './utils/rateLimit.js';
 import { closeHttpServer } from './utils/serverShutdown.js';
+import { formatBoundAddress, listenOnAddress, resolveDisplayHost } from './utils/listenAddress.js';
+import { exitAfterBindFailure } from './utils/bindFailureExit.js';
 import { logger } from './utils/logger.js';
+import { closeAdminMcpHandler, handleAdminMcpRequest } from './services/adminMcp/handler.js';
+import { ADMIN_MCP_PATH } from './services/adminMcp/settings.js';
 
 /**
  * Get the directory of the current module
@@ -53,12 +84,14 @@ export class AppServer {
   private server: http.Server | null = null;
   private connections = new Set<Socket>();
   private port: number | string;
+  private host: string | undefined;
   private frontendPath: string | null = null;
   private basePath: string;
   private disableWeb: boolean;
 
   constructor() {
     this.app = express();
+    this.app.use(replicaRequestContext);
     this.app.set('trust proxy', resolveTrustProxySetting());
     // Delegate-based CORS so the Host header is available for the same-host
     // check inside resolveCorsOrigin.
@@ -78,6 +111,7 @@ export class AppServer {
       ),
     );
     this.port = config.port;
+    this.host = config.host;
     this.basePath = config.basePath;
     this.disableWeb = isWebDisabled();
   }
@@ -90,6 +124,21 @@ export class AppServer {
 
       // Initialize default admin user if no users exist
       await initializeDefaultUser();
+      try {
+        await ensureUserGroupsBackfilled();
+      } catch (error) {
+        logger.warn('Could not backfill first-class user groups:', error);
+      }
+      await warnMissingToolPolicyReferences();
+
+      // Replace raw bearer tokens stored by older versions with their hash
+      try {
+        const hashed = await getBearerKeyDao().hashLegacyTokens();
+        if (hashed > 0) logger.log(`Hashed ${hashed} legacy bearer key(s)`);
+      } catch (error) {
+        // e.g. read-only settings file: unmigrated keys keep working until it is writable
+        logger.warn('Could not hash legacy bearer keys:', error);
+      }
 
       // Initialize OAuth provider if configured (for proxying upstream MCP OAuth)
       await initOAuthProvider();
@@ -104,18 +153,46 @@ export class AppServer {
       // Initialize OAuth authorization server (for MCPHub's own OAuth)
       await initOAuthServer();
 
+      if (config.smartRoutingPath && config.smartRoutingPath !== '$smart') {
+        const [groups, servers] = await Promise.all([
+          getGroupDao().findAll(),
+          getServerDao().findAll(),
+        ]);
+        for (const target of [...groups, ...servers]) assertSmartRoutingNameAvailable(target.name);
+        for (const group of groups) assertSmartRoutingNameAvailable(group.id);
+      }
+
       initMiddlewares(this.app);
       await initRoutes(this.app);
+
+      // Admin MCP endpoint (ADR 0007): one path segment, so it never matches
+      // `/:user/mcp/:group` or group routing, and it bypasses the data-plane
+      // middleware. It answers 404 unless enabled.
+      for (const method of ['post', 'get', 'delete'] as const) {
+        this.app[method](
+          `${this.basePath}${ADMIN_MCP_PATH}`,
+          mcpConnectionRateLimiter,
+          handleAdminMcpRequest,
+        );
+      }
+
+      // Bring up the file-staging ledger before serving tool calls (#1056,
+      // R4b): the process/DB lock must fail at startup, not on the first tool
+      // call that needs staging. Failure is logged, never fatal.
+      await this.initializeFileStaging();
+      startAuditRetentionScheduler();
+
       logger.log('Server initialized successfully');
 
-      initUpstreamServers()
-        .then(() => {
+      const upstreamInitialization = initUpstreamServers()
+        .then(async () => {
           logger.log('MCP server initialized successfully');
 
           // Original routes (global and group-based)
           this.app.get(
             `${this.basePath}/sse/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             (req, res) => handleSseConnection(req, res),
           );
@@ -128,18 +205,21 @@ export class AppServer {
           this.app.post(
             `${this.basePath}/mcp/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             handleMcpPostRequest,
           );
           this.app.get(
             `${this.basePath}/mcp/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             handleMcpOtherRequest,
           );
           this.app.delete(
             `${this.basePath}/mcp/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             handleMcpOtherRequest,
           );
@@ -148,6 +228,7 @@ export class AppServer {
           this.app.get(
             `${this.basePath}/:user/sse/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             (req, res) => handleSseConnection(req, res),
           );
@@ -160,21 +241,25 @@ export class AppServer {
           this.app.post(
             `${this.basePath}/:user/mcp/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             handleMcpPostRequest,
           );
           this.app.get(
             `${this.basePath}/:user/mcp/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             handleMcpOtherRequest,
           );
           this.app.delete(
             `${this.basePath}/:user/mcp/:group(.*)?`,
             mcpConnectionRateLimiter,
+            smartRoutingPathMiddleware,
             sseUserContextMiddleware,
             handleMcpOtherRequest,
           );
+          await startReplicaSync(reconcileReplicaServers);
         })
         .catch((error) => {
           logger.error('Error initializing MCP server', safeStringify({ error }));
@@ -184,9 +269,33 @@ export class AppServer {
           // Find and serve frontend
           this.findAndServeFrontend();
         });
+      if (isReplicaMode()) await upstreamInitialization;
     } catch (error) {
       logger.error('Error initializing server', safeStringify({ error }));
       throw error;
+    }
+  }
+
+  /**
+   * Initialize the file-staging ledger when the feature is enabled (#1056).
+   * A second instance sharing the staging state directory fails here on the
+   * lock instead of on the first staging tool call. A failure (including a
+   * disabled feature whose config read fails) must never prevent startup.
+   */
+  private async initializeFileStaging(): Promise<void> {
+    try {
+      const settings = await getFileStagingSettings();
+      if (!settings.enabled) return;
+      // Hosted and replica deployments have no single local staging root; do
+      // not create directories or take the process lock there.
+      if (!isStagingRuntimeSupported()) {
+        logger.warn('File staging is enabled but this deployment mode does not support it');
+        return;
+      }
+      await getStagingStateStore();
+      logger.log('File staging ledger initialized');
+    } catch (error) {
+      logger.error('Failed to initialize the file staging ledger:', error);
     }
   }
 
@@ -228,16 +337,38 @@ export class AppServer {
   }
 
   start(): void {
-    this.server = this.app.listen(this.port, () => {
-      logger.log(`Server is running on port ${this.port}`);
-      if (this.frontendPath && !this.disableWeb) {
-        logger.log(`Open http://localhost:${this.port} in your browser to access MCPHub UI`);
-      } else {
+    this.server = listenOnAddress(
+      this.app,
+      this.port,
+      this.host,
+      () => {
+        const displayUrl = `http://${resolveDisplayHost(this.host)}:${this.port}`;
         logger.log(
-          `MCPHub API is running on http://localhost:${this.port}, but the UI is not available`,
+          `Server is running on port ${this.port} (bound to ${formatBoundAddress(this.server?.address())})`,
         );
-      }
-    });
+        if (this.frontendPath && !this.disableWeb) {
+          logger.log(`Open ${displayUrl} in your browser to access MCPHub UI`);
+        } else {
+          logger.log(`MCPHub API is running on ${displayUrl}, but the UI is not available`);
+        }
+      },
+      (error) => {
+        // Without this handler the error reaches the uncaught-exception guard, which logs it
+        // and continues: the process then either keeps running with no HTTP listener or exits
+        // with status 0, depending on what else holds the event loop open.
+        //
+        // Upstream stdio servers may already be starting; stop them rather than orphan them,
+        // and wait for those terminations before exiting: process.exit() would cancel them.
+        void exitAfterBindFailure({
+          error,
+          host: this.host,
+          port: this.port,
+          cleanupUpstreamServers: cleanupAllServers,
+          drainUpstreamTerminations: drainStdioTerminations,
+          budgetMs: STDIO_TERMINATION_DRAIN_BUDGET_MS,
+        });
+      },
+    );
     this.server.on('connection', (socket) => {
       this.connections.add(socket);
       socket.once('close', () => this.connections.delete(socket));
@@ -249,25 +380,49 @@ export class AppServer {
    */
   async shutdown(): Promise<void> {
     logger.log('[SHUTDOWN] Starting graceful shutdown...');
+    stopAuditRetentionScheduler();
+    await stopReplicaSync();
 
     // Stop accepting new connections while existing requests finish within the grace period.
     const httpShutdown = this.server
       ? closeHttpServer(this.server, this.connections)
       : Promise.resolve();
 
+    // In-flight calls still need their upstream clients until HTTP draining completes.
+    await httpShutdown;
+
     // Close all MCP clients and stateless modern MCP exchanges.
     try {
       cleanupAllServers();
       await closeModernMcpHandler?.();
+      await closeAdminMcpHandler?.();
+      // Every caller of shutdown() calls process.exit() right afterwards. That
+      // cancels the asynchronous half of an upstream termination, the tree-kill
+      // spawn and the SIGKILL escalation, and leaves the descendants of an
+      // `npx` wrapper running. This is the exit path that runs on every Ctrl-C
+      // and service stop, so it is also the one that collects orphans.
+      const settled = await drainStdioTerminations(STDIO_TERMINATION_DRAIN_BUDGET_MS);
+      if (!settled) {
+        logger.warn('[SHUTDOWN] Upstream stdio cleanup did not settle; possible orphans');
+      }
       logger.log('[SHUTDOWN] MCP clients closed');
     } catch (error) {
       logger.error('[SHUTDOWN] Error closing MCP clients', safeStringify({ error }));
     }
 
-    await httpShutdown;
     this.server = null;
 
+    // Hand the staging lock back before the process exits: the next instance
+    // would otherwise refuse to start until the heartbeat staleness window.
+    try {
+      const { releaseAllStagingProcessLocks } = await import('./services/fileStaging/processLock.js');
+      await releaseAllStagingProcessLocks();
+    } catch (error) {
+      logger.error('[SHUTDOWN] Error releasing the staging lock', safeStringify({ error }));
+    }
+
     // Close database connection if in database mode
+    await closeLoginAuditPool({ stopQueue: true }).catch(() => undefined);
     const useDatabase =
       process.env.USE_DB !== undefined ? process.env.USE_DB === 'true' : !!process.env.DB_URL;
     if (useDatabase) {

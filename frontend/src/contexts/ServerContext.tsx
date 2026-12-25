@@ -1,7 +1,9 @@
 import React, { createContext, useState, useEffect, useRef, useCallback, useContext } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Server, ApiResponse } from '@/types';
+import { Server, ServerConfig, ApiResponse } from '@/types';
+import { createServerPollingPolicy } from '@/utils/serverPolling';
 import { applyServerListPatch } from '@/utils/serverListState';
+import { subscribeToOAuthCallbacks } from '@/utils/oauthCallbackChannel';
 import { disconnectServerOAuth as disconnectServerOAuthRequest } from '@/services/serverOAuthService';
 import { apiDelete, apiGet, apiPost, apiPut } from '../utils/fetchInterceptor';
 import { useAuth } from './AuthContext';
@@ -24,43 +26,14 @@ const getInitialServersPerPage = (): number => {
   return VALID_PAGE_SIZES.has(parsed) ? parsed : DEFAULT_SERVERS_PER_PAGE;
 };
 
-// Configuration options
-const CONFIG = {
-  // Initialization phase configuration
-  startup: {
-    maxAttempts: 60, // Maximum number of attempts during initialization
-    pollingInterval: 3000, // Polling interval during initialization (3 seconds)
-  },
-  // Normal operation phase configuration
-  normal: {
-    pollingInterval: 30000, // Polling interval during normal operation (30 seconds)
-  },
-};
-
-// Pagination info type
-interface PaginationInfo {
-  page: number;
-  limit: number;
-  total: number;
-  totalPages: number;
-  hasNextPage: boolean;
-  hasPrevPage: boolean;
-}
-
-type ServerListResponse = ApiResponse<Server[]> & {
-  pagination?: PaginationInfo;
-  allServers?: Server[];
-};
-
 // Context type definition
 interface ServerContextType {
-  servers: Server[];
   allServers: Server[]; // All servers without pagination, for Dashboard, Groups, Settings
   error: string | null;
   setError: (error: string | null) => void;
   isLoading: boolean;
+  hasLoadedServers: boolean;
   fetchAttempts: number;
-  pagination: PaginationInfo | null;
   currentPage: number;
   serversPerPage: number;
   setCurrentPage: (page: number) => void;
@@ -84,234 +57,93 @@ const ServerContext = createContext<ServerContextType | undefined>(undefined);
 export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { t } = useTranslation();
   const { auth } = useAuth();
-  const [servers, setServers] = useState<Server[]>([]);
   const [allServers, setAllServers] = useState<Server[]>([]); // All servers without pagination
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
-  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [hasLoadedServers, setHasLoadedServers] = useState(false);
   const [fetchAttempts, setFetchAttempts] = useState(0);
-  const [pagination, setPagination] = useState<PaginationInfo | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [serversPerPage, setServersPerPage] = useState(getInitialServersPerPage);
 
-  // Timer reference for polling
-  const intervalRef = useRef<NodeJS.Timeout | null>(null);
-  // Track current attempt count to avoid dependency cycles
-  const attemptsRef = useRef<number>(0);
+  // Schedule the next poll only after the current request completes.
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Track last fetch time to implement smart refresh
   const lastFetchTimeRef = useRef<number>(0);
+  const packageRefreshUntilRef = useRef(0);
   // Minimum interval between manual refreshes (5 seconds in dev, 3 seconds in prod)
   const MIN_REFRESH_INTERVAL = process.env.NODE_ENV === 'development' ? 5000 : 3000;
 
   // Clear the timer
   const clearTimer = () => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
   };
 
-  const applyServerResponse = useCallback((serverData: ServerListResponse | Server[]) => {
-    if (serverData && !Array.isArray(serverData) && serverData.success && Array.isArray(serverData.data)) {
-      setServers(serverData.data);
-      setAllServers(Array.isArray(serverData.allServers) ? serverData.allServers : serverData.data);
-      setPagination(serverData.pagination ?? null);
-      return;
-    }
-
-    if (Array.isArray(serverData)) {
-      setServers(serverData);
-      setAllServers(serverData);
-      setPagination(null);
-      return;
-    }
-
-    console.error('Invalid server data format', { serverData });
-    setServers([]);
-    setAllServers([]);
-    setPagination(null);
-  }, []);
-
-  // Start normal polling
-  const startNormalPolling = useCallback(
-    (options?: { immediate?: boolean }) => {
-      const immediate = options?.immediate ?? true;
-      // Ensure no other timers are running
-      clearTimer();
-
-      const fetchServers = async () => {
-        try {
-          console.log('[ServerContext] Fetching servers from API...');
-          // Build query parameters for pagination
-          const params = new URLSearchParams();
-          params.append('page', currentPage.toString());
-          params.append('limit', serversPerPage.toString());
-
-          const serverData = (await apiGet(`/servers?${params.toString()}`)) as ServerListResponse;
-
-          // Update last fetch time
-          lastFetchTimeRef.current = Date.now();
-          applyServerResponse(serverData);
-
-          // Reset error state
-          setError(null);
-        } catch (err) {
-          console.error('Error fetching servers during normal polling', { err });
-
-          // Use friendly error message
-          if (!navigator.onLine) {
-            setError(t('errors.network'));
-          } else if (
-            err instanceof TypeError &&
-            (err.message.includes('NetworkError') || err.message.includes('Failed to fetch'))
-          ) {
-            setError(t('errors.serverConnection'));
-          } else {
-            setError(t('errors.serverFetch'));
-          }
-        }
-      };
-
-      // Execute immediately unless explicitly skipped
-      if (immediate) {
-        fetchServers();
-      }
-
-      // Set up regular polling
-      intervalRef.current = setInterval(fetchServers, CONFIG.normal.pollingInterval);
-    },
-    [applyServerResponse, t, currentPage, serversPerPage],
-  );
-
-  // Watch for authentication status changes
   useEffect(() => {
-    if (auth.isAuthenticated) {
-      console.log('[ServerContext] User authenticated, triggering refresh');
-      // When user logs in, trigger a refresh to load servers
-      setRefreshKey((prevKey) => prevKey + 1);
-    } else {
-      console.log('[ServerContext] User not authenticated, clearing data and stopping polling');
-      // When user logs out, clear data and stop polling
-      clearTimer();
-      setServers([]);
-      setAllServers([]);
-      setIsInitialLoading(false);
-      setError(null);
-    }
-  }, [auth.isAuthenticated]);
-
-  useEffect(() => {
-    // If not authenticated, don't poll
     if (!auth.isAuthenticated) {
-      console.log('[ServerContext] User not authenticated, skipping polling setup');
+      setAllServers([]);
+      setHasLoadedServers(false);
+      setError(null);
       return;
     }
 
-    // Reset attempt count
-    if (refreshKey > 0) {
-      attemptsRef.current = 0;
-      setFetchAttempts(0);
-    }
+    let active = true;
+    const controller = new AbortController();
+    const policy = createServerPollingPolicy(Date.now, packageRefreshUntilRef.current);
+    setFetchAttempts(0);
 
-    // Initialization phase request function
-    const fetchInitialData = async () => {
+    const fetchServers = async () => {
+      let delay: number;
       try {
-        console.log('[ServerContext] Initial fetch - attempt', attemptsRef.current + 1);
-        // Build query parameters for pagination
-        const params = new URLSearchParams();
-        params.append('page', currentPage.toString());
-        params.append('limit', serversPerPage.toString());
-
-        const serverData = (await apiGet(`/servers?${params.toString()}`)) as ServerListResponse;
-
-        // Update last fetch time
+        const response = (await apiGet('/servers', {
+          signal: controller.signal,
+        })) as ApiResponse<Server[]> | Server[];
+        if (!active) return;
+        if (!Array.isArray(response) && (!response.success || !Array.isArray(response.data))) {
+          throw new Error('Invalid server list response');
+        }
+        const all = Array.isArray(response) ? response : response.data!;
+        delay = policy.success(all);
         lastFetchTimeRef.current = Date.now();
-        applyServerResponse(serverData);
-
-        setIsInitialLoading(false);
-        // Initialization successful, start normal polling (skip immediate to avoid duplicate fetch)
-        startNormalPolling({ immediate: false });
-        return true;
+        setAllServers(all);
+        setHasLoadedServers(true);
+        setFetchAttempts(0);
+        setError(null);
       } catch (err) {
-        // Increment attempt count, use ref to avoid triggering effect rerun
-        attemptsRef.current += 1;
-        console.error('Initial loading attempt failed', {
-          attempt: attemptsRef.current,
-          err,
-        });
-
-        // Update state for display
-        setFetchAttempts(attemptsRef.current);
-
-        // Set appropriate error message
-        if (!navigator.onLine) {
-          setError(t('errors.network'));
-        } else {
-          setError(t('errors.initialStartup'));
-        }
-
-        // If maximum attempt count is exceeded, give up initialization and switch to normal polling
-        if (attemptsRef.current >= CONFIG.startup.maxAttempts) {
-          console.log('Maximum startup attempts reached, switching to normal polling');
-          setIsInitialLoading(false);
-          // Clear initialization polling
-          clearTimer();
-          // Switch to normal polling mode
-          startNormalPolling();
-        }
-
-        return false;
+        if (!active) return;
+        delay = policy.failure();
+        setFetchAttempts((attempts) => attempts + 1);
+        console.error('Error fetching servers', { err });
+        setError(t(!navigator.onLine ? 'errors.network' : 'errors.serverFetch'));
       }
+      if (active) timerRef.current = setTimeout(fetchServers, delay);
     };
 
-    // On component mount, set appropriate polling based on current state
-    if (isInitialLoading) {
-      // Ensure no other timers are running
-      clearTimer();
-
-      // Execute initial request immediately
-      fetchInitialData();
-
-      // Set polling interval for initialization phase
-      intervalRef.current = setInterval(fetchInitialData, CONFIG.startup.pollingInterval);
-      console.log(`Started initial polling with interval: ${CONFIG.startup.pollingInterval}ms`);
-    } else {
-      // Initialization completed, start normal polling
-      startNormalPolling();
-    }
-
-    // Cleanup function
+    void fetchServers();
     return () => {
+      active = false;
+      controller.abort();
       clearTimer();
     };
-  }, [applyServerResponse, refreshKey, t, isInitialLoading, startNormalPolling, currentPage, serversPerPage]);
-
-  useEffect(() => {
-    if (!pagination) {
-      return;
-    }
-
-    const totalPages = Math.max(1, pagination.totalPages || 1);
-    if (currentPage > totalPages) {
-      setCurrentPage(totalPages);
-    }
-  }, [pagination, currentPage]);
+  }, [auth.isAuthenticated, refreshKey, t]);
 
   // Manually trigger refresh (always refreshes)
   const triggerRefresh = useCallback(() => {
     // Clear current timer
     clearTimer();
 
-    // If in initialization phase, reset initialization state
-    if (isInitialLoading) {
-      setIsInitialLoading(true);
-      attemptsRef.current = 0;
-      setFetchAttempts(0);
-    }
-
     // Change in refreshKey will trigger useEffect to run again
     setRefreshKey((prevKey) => prevKey + 1);
-  }, [isInitialLoading]);
+  }, []);
+
+  // A finished OAuth callback changes server status; refetch instead of waiting
+  // for the slow poll.
+  useEffect(() => {
+    if (!auth.isAuthenticated) return;
+    return subscribeToOAuthCallbacks(triggerRefresh);
+  }, [auth.isAuthenticated, triggerRefresh]);
 
   // Smart refresh with debounce (only refresh if enough time has passed)
   const refreshIfNeeded = useCallback(() => {
@@ -322,7 +154,7 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     console.log('[ServerContext] refreshIfNeeded called', { timeSinceLastFetch });
 
     // Only refresh if enough time has passed since last fetch
-    if (timeSinceLastFetch >= MIN_REFRESH_INTERVAL) {
+    if (lastFetchTimeRef.current > 0 && timeSinceLastFetch >= MIN_REFRESH_INTERVAL) {
       console.log('[ServerContext] Triggering refresh after minimum interval', {
         minRefreshInterval: MIN_REFRESH_INTERVAL,
       });
@@ -406,7 +238,6 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
 
-        setServers((prev) => applyServerListPatch(prev, server.name, { enabled }));
         setAllServers((prev) => applyServerListPatch(prev, server.name, { enabled }));
         setRefreshKey((prevKey) => prevKey + 1);
         return true;
@@ -427,7 +258,7 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           name: string;
           status: string;
           tools: any[];
-          config: Record<string, any>;
+          config: ServerConfig;
         }> = await apiGet(`/servers/${encodedServerName}`);
 
         if (!serverData || !serverData.success || !serverData.data?.config) {
@@ -435,9 +266,14 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
 
+        const config = serverData.data.config;
         const result = await apiPut(`/servers/${encodedServerName}`, {
           config: {
-            ...serverData.data.config,
+            ...config,
+            env: undefined,
+            headers: undefined,
+            removeValues: { env: [], headers: [] },
+            expectedVisibleValues: config.visibleValues ?? {},
             visibility,
           },
         });
@@ -447,7 +283,6 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
 
-        setServers((prev) => applyServerListPatch(prev, server.name, { visibility }));
         setAllServers((prev) => applyServerListPatch(prev, server.name, { visibility }));
         setRefreshKey((prevKey) => prevKey + 1);
         return true;
@@ -472,7 +307,8 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
 
-        // Refresh server list after successful reload
+        // Keep polling while the background connection and version checks finish.
+        packageRefreshUntilRef.current = Date.now() + 60000;
         triggerRefresh();
         return true;
       } catch (err) {
@@ -496,7 +332,8 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           return false;
         }
 
-        // Refresh server list after successful reinstall
+        // Keep polling while the background connection and version checks finish.
+        packageRefreshUntilRef.current = Date.now() + 60000;
         triggerRefresh();
         return true;
       } catch (err) {
@@ -548,13 +385,12 @@ export const ServerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, []);
 
   const value: ServerContextType = {
-    servers,
     allServers,
     error,
     setError,
-    isLoading: isInitialLoading,
+    isLoading: auth.isAuthenticated && !hasLoadedServers && fetchAttempts === 0,
+    hasLoadedServers,
     fetchAttempts,
-    pagination,
     currentPage,
     serversPerPage,
     setCurrentPage: handlePageChange,

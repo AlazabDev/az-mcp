@@ -1,7 +1,8 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useRef, useEffect, ReactNode } from 'react';
 import { AuthState } from '../types';
 import * as authService from '../services/authService';
 import { getPublicConfig } from '../services/configService';
+import { signInWithPasskey, type PasskeySignInResult } from '../services/passkeyService';
 
 // Initial auth state
 const initialState: AuthState = {
@@ -18,24 +19,30 @@ const AuthContext = createContext<{
     username: string,
     password: string,
   ) => Promise<{ success: boolean; isUsingDefaultPassword?: boolean; message?: string }>;
+  loginWithPasskey: () => Promise<PasskeySignInResult>;
   register: (username: string, password: string, isAdmin?: boolean) => Promise<boolean>;
-  logout: () => void;
+  logout: () => Promise<void>;
 }>({
   auth: initialState,
   login: async () => ({ success: false }),
+  loginWithPasskey: async () => ({ success: false }),
   register: async () => false,
-  logout: () => {},
+  logout: async () => {},
 });
 
 // Auth provider component
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [auth, setAuth] = useState<AuthState>(initialState);
 
+  const betterAuth = useRef<Awaited<ReturnType<typeof getPublicConfig>>['betterAuth']>(undefined);
+
   // Load user if token exists
   useEffect(() => {
     const loadUser = async () => {
       // First check if authentication should be skipped
-      const { skipAuth, permissions } = await getPublicConfig();
+      const config = await getPublicConfig();
+      betterAuth.current = config.betterAuth;
+      const { skipAuth, permissions } = config;
 
       if (skipAuth) {
         // If authentication is disabled, set user as authenticated with a dummy user
@@ -160,6 +167,20 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
+  // Passkey login function. A dismissed browser prompt leaves the auth state untouched.
+  const loginWithPasskey = async (): Promise<PasskeySignInResult> => {
+    const result = await signInWithPasskey();
+    if (result.success && result.user) {
+      setAuth({
+        isAuthenticated: true,
+        loading: false,
+        user: result.user,
+        error: null,
+      });
+    }
+    return result;
+  };
+
   // Register function
   const register = async (
     username: string,
@@ -196,8 +217,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   // Logout function
-  const logout = (): void => {
-    authService.logout();
+  const logout = async (): Promise<void> => {
+    await authService.logout(betterAuth.current ?? (await getPublicConfig()).betterAuth);
     setAuth({
       ...initialState,
       loading: false,
@@ -205,7 +226,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   return (
-    <AuthContext.Provider value={{ auth, login, register, logout }}>
+    <AuthContext.Provider value={{ auth, login, loginWithPasskey, register, logout }}>
       {children}
     </AuthContext.Provider>
   );

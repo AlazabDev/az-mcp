@@ -1,25 +1,47 @@
+import VisibilityLabel from '@/components/ui/VisibilityLabel';
 import { useAuth } from '@/contexts/AuthContext';
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Edit3, Trash2, Copy, Check, Link as LinkIcon, FileCode, ChevronDown } from 'lucide-react';
+import {
+  Store,
+  Info,
+  Trash2,
+  Copy,
+  Check,
+  Link as LinkIcon,
+  FileCode,
+  Settings2,
+  BookOpen,
+  MessageSquare,
+  FileText,
+} from 'lucide-react';
 import { Group, Server, IGroupServerConfig, GroupCost } from '@/types';
 import DeleteDialog from '@/components/ui/DeleteDialog';
 import CopyClientConfigDialog from '@/components/ui/CopyClientConfigDialog';
 import {
   ACCESS_TOKEN_PLACEHOLDER,
+  isMarketplaceGroup,
   type ClientSnippetTarget,
 } from '@/utils/mcpClientSnippets';
 import { copyText } from '@/utils/clipboard';
 import { useToast } from '@/contexts/ToastContext';
-import { useSettingsData } from '@/hooks/useSettingsData';
+import { usesMarketplaceOAuth } from '../../../src/utils/marketplaceBase';
+import { useRuntimeSettings } from '@/hooks/useSettingsData';
+import type { BuiltinPublicationItem } from '@/hooks/useBuiltinCatalog';
+import type { GroupFormSection } from './GroupForm';
+import type { HostedSkill } from '../../../src/types/hostedSkill';
 import { formatTokens, percentSaved } from '@/utils/contextCost';
 
 interface GroupCardProps {
   group: Group;
+  pluginName: string;
   servers: Server[];
-  onEdit: (group: Group) => void;
+  onEdit: (group: Group, section: GroupFormSection) => void;
   onDelete: (groupId: string) => void;
   cost?: GroupCost;
+  skills?: HostedSkill[];
+  prompts?: BuiltinPublicationItem[];
+  resources?: BuiltinPublicationItem[];
 }
 
 const getServerNames = (servers: string[] | IGroupServerConfig[]): string[] =>
@@ -41,12 +63,41 @@ const getServerDisplayName = (group: Group, serverName: string): string => {
   return config.alias?.trim() || serverName;
 };
 
-const GroupCard = ({ group, servers, onEdit, onDelete, cost }: GroupCardProps) => {
+const GroupCard = ({
+  group,
+  pluginName,
+  servers,
+  onEdit,
+  onDelete,
+  cost,
+  skills,
+  prompts,
+  resources,
+}: GroupCardProps) => {
   const { t } = useTranslation();
   const { auth } = useAuth();
   const canManage = !!auth.user && (auth.user.isAdmin || auth.user.username === group.owner);
+  const skillsDelivery = group.skillsDelivery ?? 'native';
+  const availableSkills =
+    skills && (skillsDelivery === 'off' ? 0 : skills.filter((skill) => skill.enabled).length);
+  const linksToMcp = !!availableSkills;
+  const countGroupBuiltins = (items?: BuiltinPublicationItem[]) =>
+    items?.filter(
+      (item) =>
+        item.enabled !== false && Array.isArray(item.groupIds) && item.groupIds.includes(group.id),
+    ).length;
+  const builtinNodes = [
+    { kind: 'prompts', count: countGroupBuiltins(prompts), Icon: MessageSquare },
+    { kind: 'resources', count: countGroupBuiltins(resources), Icon: FileText },
+  ] as const;
+  const skillNodeStatus =
+    skillsDelivery === 'off'
+      ? 'groups.skillsDeliveryOff'
+      : skills?.length && !linksToMcp
+        ? 'groups.allSkillsPaused'
+        : undefined;
   const { showToast } = useToast();
-  const { installConfig, nameSeparator } = useSettingsData();
+  const { installConfig, nameSeparator, routingConfig, oauthServerConfig } = useRuntimeSettings();
   const baseUrl = installConfig?.baseUrl?.replace(/\/+$/, '') || '';
 
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
@@ -54,7 +105,6 @@ const GroupCard = ({ group, servers, onEdit, onDelete, cost }: GroupCardProps) =
   const [copied, setCopied] = useState(false);
   const [showCopyDropdown, setShowCopyDropdown] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-
   useEffect(() => {
     const handle = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
@@ -83,7 +133,8 @@ const GroupCard = ({ group, servers, onEdit, onDelete, cost }: GroupCardProps) =
   // The raw groupEndpoint above is intentionally left as-is for the legacy
   // "Copy URL" actions.
   const clientConfigEndpoint = `${baseUrl}/mcp/${encodeURIComponent(group.name)}`;
-  const groupOpenApiEndpoint = `${baseUrl}/api/${group.name}`;
+  const openApiRouteName = routingConfig.enableGroupNameRoute ? group.name : group.id;
+  const groupOpenApiEndpoint = `${baseUrl}/openapi/${encodeURIComponent(openApiRouteName)}`;
 
   const serverNames = getServerNames(group.servers);
   const groupServers = servers.filter((s) => serverNames.includes(s.name));
@@ -125,6 +176,37 @@ const GroupCard = ({ group, servers, onEdit, onDelete, cost }: GroupCardProps) =
 
   const totalVisibleTools = groupServers.reduce((acc, s) => acc + tally(s).visibleTools, 0);
 
+  const costId = useId();
+  const saved = cost?.smartRouting ? percentSaved(cost.direct.exposed, cost.smartRouting.base) : 0;
+  const counts = (
+    <span className="tabular-nums">
+      {groupServers.length} {t('common.countServer', { count: groupServers.length })} ·{' '}
+      {totalVisibleTools} {t('common.countTool', { count: totalVisibleTools })}
+    </span>
+  );
+
+  const skillNode = (
+    <>
+      <span className="group-route-marker text-[var(--hub-ink-3)]">
+        <BookOpen size={12} aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1 truncate">{t('skills.title')}</span>
+      <span className="group-route-value">
+        {skillNodeStatus ? (
+          <>
+            {skills?.length ? `0/${skills.length} · ` : ''}
+            {t(skillNodeStatus)}
+          </>
+        ) : skills?.length ? (
+          t('groups.skillsAvailableCount', { available: availableSkills, linked: skills.length })
+        ) : (
+          availableSkills
+        )}
+      </span>
+      {linksToMcp && <span className="group-route-value">MCP</span>}
+    </>
+  );
+
   return (
     <div className="hub-card flex h-full flex-col overflow-visible">
       {/* Header */}
@@ -133,36 +215,30 @@ const GroupCard = ({ group, servers, onEdit, onDelete, cost }: GroupCardProps) =
         style={{ borderBottom: '1px solid var(--hub-line-2)' }}
       >
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <span style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.015em' }}>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <span
+              title={group.id}
+              className="wrap-anywhere"
+              style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.015em' }}
+            >
               {group.name}
             </span>
-            <span
-              className="hub-mono"
-              style={{
-                fontSize: 11,
-                color: 'var(--hub-ink-3)',
-                padding: '0 6px',
-                border: '1px solid var(--hub-line)',
-                borderRadius: 4,
-                height: 18,
-                display: 'inline-flex',
-                alignItems: 'center',
-              }}
-              title={group.id}
-            >
-              {group.id}
-            </span>
-          </div>
-          <div className="mt-1 text-xs text-[var(--hub-ink-3)]">
-            {group.visibility
-              ? t(
-                  `server.visibility${group.visibility === 'group' ? 'Group' : group.visibility === 'public' ? 'Public' : 'Private'}`,
-                )
-              : t('groups.legacyVisibility')}
+            {group.visibility ? (
+              <VisibilityLabel visibility={group.visibility} />
+            ) : (
+              <span
+                className="text-xs text-[var(--hub-ink-3)]"
+                title={t('groups.legacyVisibilityHint')}
+              >
+                {t('groups.legacyVisibility')}
+              </span>
+            )}
           </div>
           {group.description && (
-            <div style={{ fontSize: 12.5, color: 'var(--hub-ink-3)', marginTop: 2 }}>
+            <div
+              className="wrap-anywhere"
+              style={{ fontSize: 12.5, color: 'var(--hub-ink-3)', marginTop: 2 }}
+            >
               {group.description}
             </div>
           )}
@@ -216,213 +292,217 @@ const GroupCard = ({ group, servers, onEdit, onDelete, cost }: GroupCardProps) =
             )}
           </div>
           {canManage && (
-            <>
-              <button
-                onClick={() => onEdit(group)}
-                className="hub-icon-btn sm"
-                title={t('groups.edit')}
-              >
-                <Edit3 size={13} />
-              </button>
-              <button
-                onClick={() => setShowDeleteDialog(true)}
-                className="hub-icon-btn sm"
-                title={t('groups.delete')}
-                style={{ color: 'var(--hub-ink-3)' }}
-              >
-                <Trash2 size={13} />
-              </button>
-            </>
+            <button
+              onClick={() => setShowDeleteDialog(true)}
+              className="hub-icon-btn sm danger"
+              title={t('groups.delete')}
+            >
+              <Trash2 size={13} />
+            </button>
           )}
         </div>
       </div>
 
-      {/* Routing diagram */}
-      <div
-        className="grid flex-1 items-center gap-3 px-4 py-3"
-        style={{ gridTemplateColumns: '1fr 80px 1fr', minHeight: 180 }}
-      >
-        {/* Servers */}
-        <div className="flex flex-col gap-1.5">
-          {groupServers.length === 0 ? (
-            <div style={{ fontSize: 12, color: 'var(--hub-ink-3)' }}>{t('groups.noServers')}</div>
-          ) : (
-            groupServers.map((s) => {
+      <div className="group-route flex flex-1">
+        <div className="group-route-diagram grid flex-1 items-center px-4 py-3">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            {groupServers.map((s) => {
               const tn = tally(s);
               return (
-                <div
-                  key={s.name}
-                  className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-md"
-                  style={{
-                    background: 'var(--hub-bg-2)',
-                    border: '1px solid var(--hub-line-2)',
-                  }}
-                >
-                  <span
-                    className="inline-block flex-shrink-0"
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 50,
-                      background:
-                        s.status === 'connected'
-                          ? 'var(--hub-ok)'
-                          : s.status === 'connecting'
-                            ? 'var(--hub-warn)'
-                            : 'var(--hub-err)',
-                    }}
-                  />
-                  <span className="hub-mono truncate flex-1" style={{ fontSize: 12.5 }}>
+                <div key={s.name} className="group-route-node">
+                  <span className="group-route-marker">
+                    <span
+                      className="inline-block flex-shrink-0"
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 50,
+                        background:
+                          s.status === 'connected'
+                            ? 'var(--hub-ok)'
+                            : s.status === 'connecting'
+                              ? 'var(--hub-warn)'
+                              : 'var(--hub-err)',
+                      }}
+                    />
+                  </span>
+                  <span className="hub-mono truncate flex-1">
                     <span title={s.name}>{getServerDisplayName(group, s.name)}</span>
                   </span>
-                  <span
-                    className="hub-mono hub-num flex-shrink-0"
-                    style={{ fontSize: 11, color: 'var(--hub-ink-3)' }}
-                  >
+                  <span className="group-route-value hub-mono">
                     {tn.visibleTools}/{tn.totalTools} tools
                   </span>
                 </div>
               );
-            })
-          )}
-        </div>
+            })}
+            {!!skills?.length || skillNodeStatus ? (
+              <div className="group-route-node">{skillNode}</div>
+            ) : null}
+            {!groupServers.length &&
+              !skills?.length &&
+              !skillNodeStatus &&
+              !builtinNodes.some((node) => node.count) && (
+                <span className="text-xs text-[var(--hub-ink-3)]">{t('groups.noServers')}</span>
+              )}
+            {builtinNodes.map(
+              ({ kind, count, Icon }) =>
+                !!count && (
+                  <div key={kind} className="group-route-node">
+                    <span className="group-route-marker text-[var(--hub-ink-3)]">
+                      <Icon size={12} aria-hidden="true" />
+                    </span>
+                    <span className="min-w-0 flex-1 wrap-anywhere">{t(`pages.${kind}.title`)}</span>
+                    <span className="group-route-value hub-mono">{count}</span>
+                    <span className="group-route-value">MCP</span>
+                  </div>
+                ),
+            )}
+          </div>
 
-        {/* Flow */}
-        <svg width="80" height="80" viewBox="0 0 80 80" className="self-center">
-          {groupServers.length === 0 ? (
-            <path
-              d="M0,40 C30,40 50,40 80,40"
-              stroke="var(--hub-line)"
-              strokeWidth="1"
-              fill="none"
-              strokeDasharray="3 3"
-            />
-          ) : (
-            groupServers.map((_, i) => {
-              const y1 = 12 + (60 / Math.max(groupServers.length, 1)) * (i + 0.5);
-              return (
-                <path
-                  key={i}
-                  d={`M0,${y1} C 30,${y1} 50,40 80,40`}
-                  stroke="var(--hub-line)"
-                  strokeWidth="1"
-                  fill="none"
-                  strokeDasharray="3 3"
-                />
-              );
-            })
-          )}
-          <circle cx="80" cy="40" r="4" fill="var(--hub-ink)" />
-        </svg>
-
-        {/* Endpoint */}
-        <div
-          className="px-3 py-2.5 rounded-md"
-          style={{
-            border: '1px solid var(--hub-line)',
-            background: 'var(--hub-bg-2)',
-          }}
-        >
-          <div className="hub-sect" style={{ marginBottom: 4 }}>
-            endpoint
-          </div>
-          <div
-            className="hub-mono break-all"
-            style={{ fontSize: 12, color: 'var(--hub-ink-2)', lineHeight: 1.4 }}
-          >
-            <span style={{ color: 'var(--hub-ink-3)' }}>/mcp/</span>
-            <b style={{ color: 'var(--hub-ink)', fontWeight: 600 }}>{group.name}</b>
-          </div>
-          <div
-            className="hub-mono break-all"
-            style={{ fontSize: 12, color: 'var(--hub-ink-2)', lineHeight: 1.4 }}
-          >
-            <span style={{ color: 'var(--hub-ink-3)' }}>/api/</span>
-            <b style={{ color: 'var(--hub-ink)', fontWeight: 600 }}>{group.name}</b>
-          </div>
-          <div className="flex gap-1.5 mt-2">
-            <button
-              className="hub-btn sm flex-1 justify-center"
-              onClick={() => doCopy(groupEndpoint)}
-              title={t('common.copyUrl')}
-            >
-              <Copy size={11} /> MCP
-            </button>
-            <button
-              className="hub-btn sm flex-1 justify-center"
-              onClick={() => doCopy(groupOpenApiEndpoint)}
-              title={t('common.copyOpenApiUrl')}
-            >
-              <Copy size={11} /> OpenAPI
-            </button>
+          <div className="min-w-0 divide-y divide-[var(--hub-line)] overflow-hidden rounded-md border border-[var(--hub-line)] bg-[var(--hub-bg-2)]">
+            {(
+              [
+                ['mcp', group.name, groupEndpoint, 'common.copyUrl'],
+                ['openapi', openApiRouteName, groupOpenApiEndpoint, 'common.copyOpenApiUrl'],
+              ] as const
+            ).map(([type, name, endpoint, copyLabel]) => (
+              <div
+                key={type}
+                className="flex min-w-0 items-center justify-between gap-2 px-2.5 py-1"
+              >
+                <span className="hub-mono min-w-0 wrap-anywhere text-xs text-[var(--hub-ink-3)]">
+                  /{type}/<b className="text-[var(--hub-ink)]">{name}</b>
+                </span>
+                <button
+                  type="button"
+                  className="hub-icon-btn sm shrink-0"
+                  title={t(copyLabel)}
+                  aria-label={t(copyLabel)}
+                  onClick={() => doCopy(endpoint)}
+                >
+                  <Copy size={13} aria-hidden="true" />
+                </button>
+              </div>
+            ))}
           </div>
         </div>
       </div>
 
       {/* Footer */}
       <div
-        className="flex justify-between items-center px-4 py-2"
+        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2"
         style={{
           borderTop: '1px solid var(--hub-line-2)',
-          background: 'var(--hub-bg-2)',
           fontSize: 12,
           color: 'var(--hub-ink-3)',
         }}
       >
         <div>
-          <div className="hub-mono">
-            <span style={{ color: 'var(--hub-ink-2)' }}>{groupServers.length}</span>{' '}
-            {t('nav.servers').toLowerCase()} ·{' '}
-            <span style={{ color: 'var(--hub-ink-2)' }}>{totalVisibleTools}</span>{' '}
-            {t('server.tools').toLowerCase()}
-          </div>
-          {cost && (
-            <div className="hub-mono mt-1" style={{ fontSize: 11.5, color: 'var(--hub-ink-3)' }}>
-              <div title={t('cost.estimate')}>
-                {t('cost.totalFootprint')}: {formatTokens(cost.direct.exposed)}/
-                {formatTokens(cost.direct.gross)}
-              </div>
-              {cost.smartRouting && (
-                <>
-                  <div>
-                    {t('cost.smartRouting')}: {formatTokens(cost.smartRouting.base)} (
-                    {t('cost.saved', {
-                      percent: percentSaved(cost.direct.exposed, cost.smartRouting.base),
+          {cost ? (
+            <>
+              <button
+                type="button"
+                popoverTarget={costId}
+                title={t('cost.totalFootprint')}
+                className="flex items-center gap-1.5 py-1 hover:text-[var(--hub-ink)]"
+              >
+                <Info size={13} aria-hidden="true" />
+                {counts}
+                <span className="sr-only"> · {t('cost.totalFootprint')}</span>
+              </button>
+              <div
+                id={costId}
+                popover="auto"
+                className="hub-card group-cost-popover p-3 text-xs text-[var(--hub-ink-2)] shadow-lg"
+              >
+                <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-2 tabular-nums">
+                  <dt title={t('cost.estimate')}>{t('cost.totalFootprint')}</dt>
+                  <dd className="text-right">
+                    {formatTokens(cost.direct.exposed)}/{formatTokens(cost.direct.gross)}
+                  </dd>
+                  {cost.smartRouting && (
+                    <>
+                      <dt>{t('cost.smartRouting')}</dt>
+                      <dd className="text-right">
+                        {formatTokens(cost.smartRouting.base)}
+                        {saved > 0 && (
+                          <span className="ml-1.5 text-[var(--hub-ok)]">
+                            {t('cost.saved', { percent: saved })}
+                          </span>
+                        )}
+                      </dd>
+                      <dt title={t('cost.smartRoutingPdHint')}>{t('cost.smartRoutingPd')}</dt>
+                      <dd className="text-right">
+                        {formatTokens(cost.smartRouting.progressiveDisclosure)}
+                      </dd>
+                    </>
+                  )}
+                </dl>
+                {cost.connectedCount < cost.totalCount && (
+                  <div className="mt-2 text-[var(--hub-ink-3)]">
+                    {t('cost.connectedOf', {
+                      connected: cost.connectedCount,
+                      total: cost.totalCount,
                     })}
-                    )
                   </div>
-                  <div title={t('cost.smartRoutingPdHint')}>
-                    {t('cost.smartRoutingPd')}:{' '}
-                    {formatTokens(cost.smartRouting.progressiveDisclosure)}
-                  </div>
-                </>
-              )}
-              {cost.connectedCount < cost.totalCount && (
-                <div>
-                  {t('cost.connectedOf', {
-                    connected: cost.connectedCount,
-                    total: cost.totalCount,
-                  })}
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            </>
+          ) : (
+            counts
           )}
         </div>
-        {canManage && (
-          <button
-            className="hub-btn ghost sm"
-            style={{ color: 'var(--hub-ink-3)' }}
-            onClick={() => onEdit(group)}
-          >
-            {t('groups.configureTools') || t('groups.edit')}
-            <ChevronDown size={11} style={{ transform: 'rotate(-90deg)' }} />
-          </button>
-        )}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {isMarketplaceGroup(group.id) && (
+            <button
+              type="button"
+              className="hub-btn sm"
+              aria-haspopup="dialog"
+              onClick={() =>
+                setClientConfigTarget({
+                  name: group.name,
+                  marketplace: {
+                    pluginName,
+                    baseUrl: installConfig?.baseUrlConfigured === false ? '' : baseUrl,
+                    groupId: group.id,
+                    header: routingConfig.bearerAuthHeaderName,
+                    oauth:
+                      installConfig?.marketplaceOAuth ??
+                      usesMarketplaceOAuth(routingConfig.bearerAuthHeaderName, oauthServerConfig),
+                    bearerEnabled: routingConfig.enableBearerAuth,
+                  },
+                })
+              }
+            >
+              <Store size={13} aria-hidden="true" />
+              {t('clientConfig.marketplaceButton')}
+            </button>
+          )}
+          {canManage && (
+            <button
+              className="hub-btn sm"
+              onClick={(event) => {
+                event.currentTarget.focus();
+                onEdit(group, 'servers');
+              }}
+            >
+              <Settings2 size={13} aria-hidden="true" />
+              {t('groups.configure')}
+            </button>
+          )}
+        </div>
       </div>
 
       <CopyClientConfigDialog
         isOpen={clientConfigTarget !== null}
-        target={clientConfigTarget}
+        target={
+          clientConfigTarget?.marketplace
+            ? {
+                ...clientConfigTarget,
+                marketplace: { ...clientConfigTarget.marketplace, pluginName },
+              }
+            : clientConfigTarget
+        }
         onClose={() => setClientConfigTarget(null)}
       />
 

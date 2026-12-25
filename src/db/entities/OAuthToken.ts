@@ -33,6 +33,9 @@ export class OAuthToken {
   @Column({ type: 'varchar', length: 512, nullable: true })
   scope?: string;
 
+  @Column({ type: 'text', nullable: true })
+  resource?: string;
+
   @Index()
   @Column({ name: 'client_id', type: 'varchar', length: 255 })
   clientId: string;
@@ -40,6 +43,12 @@ export class OAuthToken {
   @Index()
   @Column({ type: 'varchar', length: 255 })
   username: string;
+
+  @Column({ name: 'approval_id', type: 'uuid', nullable: true })
+  approvalId?: string;
+
+  @Column({ name: 'session_version', type: 'varchar', length: 64, nullable: true })
+  sessionVersion?: string;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamp' })
   createdAt: Date;

@@ -1,3 +1,4 @@
+import { getUserSessionVersion } from '../utils/userSession.js';
 import express from 'express';
 import request from 'supertest';
 import { jest } from '@jest/globals';
@@ -17,6 +18,9 @@ const mockGetSystemConfig = jest.fn();
 const mockGetCachedSystemConfig = jest.fn();
 
 jest.mock('../dao/index.js', () => ({
+  getUserDao: () => ({
+    findByUsername: async (username: string) => ({ username, password: 'hashed' }),
+  }),
   getBearerKeyDao: jest.fn(() => ({
     findEnabled: findEnabledMock,
   })),
@@ -59,6 +63,7 @@ jest.mock('../services/betterAuthConfig.js', () => ({
 }));
 
 import { auth } from './auth.js';
+import config from '../config/index.js';
 
 describe('auth middleware', () => {
   beforeEach(() => {
@@ -116,6 +121,26 @@ describe('auth middleware', () => {
 
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ success: true });
+  });
+
+  it('accepts a hashed bearer key and rejects a wrong token', async () => {
+    const { toStoredToken } = await import('../utils/bearerKeyToken.js');
+    findEnabledMock.mockResolvedValue([
+      {
+        id: 'key-2',
+        name: 'hashed',
+        ...toStoredToken('hashed-key'),
+        enabled: true,
+        accessType: 'all',
+      },
+    ]);
+    const app = createApp();
+
+    const ok = await request(app).get('/api/protected').set('Authorization', 'Bearer hashed-key');
+    const bad = await request(app).get('/api/protected').set('Authorization', 'Bearer hashed-kex');
+
+    expect(ok.status).toBe(200);
+    expect(bad.status).toBe(401);
   });
 
   it('does not accept group-scoped bearer key auth for dashboard API routes', async () => {
@@ -459,7 +484,16 @@ describe('auth middleware', () => {
         },
       );
 
-      const token = jwt.sign({ user: { username: 'jwt-user', isAdmin: false } }, 'test-secret');
+      const token = jwt.sign(
+        {
+          user: {
+            username: 'jwt-user',
+            isAdmin: false,
+            sessionVersion: getUserSessionVersion({ username: 'jwt-user', password: 'hashed' }),
+          },
+        },
+        'test-secret',
+      );
 
       const response = await request(app).get('/api/protected').set('x-auth-token', token);
 
@@ -468,6 +502,42 @@ describe('auth middleware', () => {
         username: 'jwt-user',
         isAdmin: false,
       });
+    });
+  });
+
+  describe('read-only mode', () => {
+    afterEach(() => {
+      config.readonly = false;
+      config.basePath = '';
+    });
+
+    // Mounted like initMiddlewares: under `${basePath}/api`, so req.path has no base path.
+    const createApiApp = (basePath: string) => {
+      config.readonly = true;
+      config.basePath = basePath;
+      const app = express();
+      app.use(`${basePath}/api`, (req, res, next) => {
+        (req as any).t = (value: string) => value;
+        auth(req, res, next);
+      });
+      app.use(`${basePath}/api`, (_req, res) => {
+        res.status(200).json({ success: true });
+      });
+      return app;
+    };
+
+    it.each(['', '/hub'])('allows tool calls under base path "%s"', async (basePath) => {
+      const app = createApiApp(basePath);
+
+      const toolCall = await request(app)
+        .post(`${basePath}/api/tools/call/demo`)
+        .set('Authorization', 'Bearer test-key');
+      const mutation = await request(app)
+        .post(`${basePath}/api/servers`)
+        .set('Authorization', 'Bearer test-key');
+
+      expect(toolCall.status).toBe(200);
+      expect(mutation.status).toBe(403);
     });
   });
 

@@ -1,4 +1,9 @@
 import { Request, Response } from 'express';
+import {
+  flushAfterCommitHooks,
+  markTransactionAborted,
+  runInDatabaseTransaction,
+} from '../../src/db/transactionContext.js';
 
 const mockServerDao = {
   findById: jest.fn(),
@@ -20,6 +25,7 @@ const mockSystemConfigDao = {
 
 const mockUserDao = {
   findAll: jest.fn(),
+  findByUsername: jest.fn(),
 };
 
 const mockGroupDao = {
@@ -52,6 +58,7 @@ const mockBroadcastPromptListChanged = jest.fn();
 const mockBroadcastResourceListChanged = jest.fn();
 const mockSyncToolEmbedding = jest.fn();
 const mockGetServerByName = jest.fn();
+const mockGetServerToolsForPrincipal = jest.fn();
 const mockAddServer = jest.fn();
 const mockAddOrUpdateServer = jest.fn();
 const mockRemoveServer = jest.fn();
@@ -59,14 +66,17 @@ const mockCloseServer = jest.fn();
 const mockToggleServerStatus = jest.fn();
 const mockReconnectServer = jest.fn();
 const mockUpdateServerInfoVisibility = jest.fn();
+const mockUpdateServerInfoMetadata = jest.fn();
+const mockSyncServerMetadataEmbedding = jest.fn();
 const mockGetServersInfo = jest.fn();
 const mockGetCurrentUser = jest.fn();
 const mockDisconnectUpstreamOAuth = jest.fn();
+const mockSuspendForUpdate = jest.fn();
 const mockDeleteCredentialBindings = jest.fn();
 const mockCopyCredentialBindings = jest.fn();
 
 jest.mock('../../src/dao/DaoFactory.js', () => ({
-  getCredentialBindingDao: jest.fn(() => ({ delete: jest.fn().mockResolvedValue(undefined) })),
+  getCredentialBindingDao: jest.fn(() => ({ suspendForUpdate: mockSuspendForUpdate, delete: jest.fn().mockResolvedValue(undefined) })),
   getServerDao: jest.fn(() => mockServerDao),
   getUserDao: jest.fn(() => mockUserDao),
   getGroupDao: jest.fn(() => mockGroupDao),
@@ -79,6 +89,7 @@ jest.mock('../../src/dao/DaoFactory.js', () => ({
 
 jest.mock('../../src/services/mcpService.js', () => ({
   getServersInfo: mockGetServersInfo,
+  getServerToolsForPrincipal: mockGetServerToolsForPrincipal,
   addServer: mockAddServer,
   addOrUpdateServer: mockAddOrUpdateServer,
   removeServer: mockRemoveServer,
@@ -93,6 +104,10 @@ jest.mock('../../src/services/mcpService.js', () => ({
   reconnectServer: mockReconnectServer,
   updateServerInfoVisibility: jest.fn((...args: unknown[]) =>
     mockUpdateServerInfoVisibility(...args),
+  ),
+  updateServerInfoMetadata: jest.fn((...args: unknown[]) => mockUpdateServerInfoMetadata(...args)),
+  syncServerMetadataEmbedding: jest.fn((...args: unknown[]) =>
+    mockSyncServerMetadataEmbedding(...args),
   ),
 }));
 
@@ -129,7 +144,15 @@ jest.mock('../../src/services/upstreamOAuthDisconnectService.js', () => ({
   disconnectUpstreamOAuth: mockDisconnectUpstreamOAuth,
 }));
 
+const mockGetOrStartSharedOAuthAuthorization = jest.fn();
+jest.mock('../../src/services/sharedOAuthFlowService.js', () => ({
+  ...(jest.requireActual('../../src/services/sharedOAuthFlowService.js') as object),
+  getOrStartSharedOAuthAuthorization: (...args: unknown[]) =>
+    mockGetOrStartSharedOAuthAuthorization(...args),
+}));
+
 import {
+  authorizeServerOAuth,
   batchCreateServers,
   createServer,
   disconnectServerOAuth,
@@ -140,10 +163,17 @@ import {
   resetPromptDescription,
   resetResourceDescription,
   resetToolDescription,
+  togglePrompt,
+  toggleResource,
   toggleServer,
+  batchToggleTools,
+  updatePromptDescription,
+  updateResourceDescription,
   updateServer,
   updateSystemConfig,
 } from '../../src/controllers/serverController.js';
+import appConfig from '../../src/config/index.js';
+import { DEFAULT_CODE_MODE_CONFIG } from '../../src/services/codeMode/types.js';
 
 describe('serverController - server share candidates', () => {
   beforeEach(() => {
@@ -156,7 +186,7 @@ describe('serverController - server share candidates', () => {
     mockUserDao.findAll.mockResolvedValue([
       { username: 'charlie', password: 'secret', isAdmin: false },
       { username: 'bob', password: 'secret', isAdmin: false },
-      { username: 'alice', password: 'secret', isAdmin: false },
+      { username: 'alice', password: 'secret', isAdmin: false, userGroups: ['readers', 'readers'] },
     ]);
   });
 
@@ -175,6 +205,7 @@ describe('serverController - server share candidates', () => {
     expect(json).toHaveBeenCalledWith({
       success: true,
       data: ['alice', 'charlie'],
+      userGroups: ['readers'],
     });
   });
 
@@ -204,6 +235,7 @@ describe('serverController - server share candidates', () => {
     expect(json).toHaveBeenCalledWith({
       success: true,
       data: ['alice', 'charlie'],
+      userGroups: [],
     });
   });
 
@@ -535,6 +567,32 @@ describe('serverController - server name charset validation', () => {
     );
   });
 
+  it('reports a non-object entry as a failed item in batch import', async () => {
+    const { json, status, response } = createResponse();
+    const request = {
+      body: { servers: [{ name: 'ok-server', config: validConfig }, null, 'name'] },
+      user: adminUser,
+    } as unknown as Request;
+
+    await batchCreateServers(request, response);
+
+    expect(status).toHaveBeenCalledWith(207);
+    expect(mockAddServer).toHaveBeenCalledTimes(1);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          successCount: 1,
+          failureCount: 2,
+          results: [
+            { name: 'ok-server', success: true },
+            { name: 'unknown', success: false, message: 'Server entry must be an object' },
+            { name: 'unknown', success: false, message: 'Server entry must be an object' },
+          ],
+        }),
+      }),
+    );
+  });
+
   it('rejects an invalid newName when renaming', async () => {
     mockServerDao.findById.mockResolvedValue({
       name: 'old-server',
@@ -585,7 +643,8 @@ describe('serverController - getAllSettings', () => {
       {
         id: 'alice-key',
         name: 'alice',
-        token: 'mcphub_abcdefghijklmnopqrstuvwxyz',
+        tokenHash: 'deadbeef',
+        tokenPrefix: 'mcphub_a',
         enabled: true,
         kind: 'user',
         owner: 'alice',
@@ -594,7 +653,8 @@ describe('serverController - getAllSettings', () => {
       {
         id: 'bob-key',
         name: 'bob',
-        token: 'mcphub_abcdefghijklmnopqrstuvwxyz',
+        tokenHash: 'deadbeef',
+        tokenPrefix: 'mcphub_a',
         enabled: true,
         kind: 'user',
         owner: 'bob',
@@ -603,7 +663,8 @@ describe('serverController - getAllSettings', () => {
       {
         id: 'system-key',
         name: 'system',
-        token: 'mcphub_abcdefghijklmnopqrstuvwxyz',
+        tokenHash: 'deadbeef',
+        tokenPrefix: 'mcphub_a',
         enabled: true,
         kind: 'system',
         accessType: 'all',
@@ -632,6 +693,9 @@ describe('serverController - getAllSettings', () => {
         systemConfig: {
           install: {
             baseUrl: 'https://hub.example.com',
+            marketplaceOAuth: false,
+            baseUrlConfigured: true,
+            allowUserSkillImport: false,
           },
         },
         bearerKeys: [
@@ -639,10 +703,120 @@ describe('serverController - getAllSettings', () => {
             id: 'alice-key',
             kind: 'user',
             owner: 'alice',
-            token: 'mcphub_a...wxyz',
+            token: 'mcphub_a...',
           }),
         ],
       },
+    });
+  });
+
+  it('never returns password hashes, OAuth secrets or per-user configs to admins (#1769)', async () => {
+    mockUserDao.findAll.mockResolvedValue([
+      {
+        username: 'admin',
+        password: '$2b$10$hashed',
+        isAdmin: true,
+      },
+    ]);
+    mockOAuthClientDao.findAll.mockResolvedValue([
+      { clientId: 'c1', clientSecret: 'super-secret', name: 'client', redirectUris: [], grants: [] },
+    ]);
+    mockOAuthTokenDao.findAll.mockResolvedValue([
+      { accessToken: 'access-1', refreshToken: 'refresh-1', clientId: 'c1', username: 'admin' },
+    ]);
+    mockUserConfigDao.getAll.mockResolvedValue({ alice: { routing: { model: 'x' } } });
+
+    const req = { user: { username: 'admin', isAdmin: true } } as unknown as Request;
+    const res = { json: jest.fn(), status: jest.fn().mockReturnThis() } as unknown as Response;
+
+    await getAllSettings(req, res);
+
+    const payload = (res.json as jest.Mock).mock.calls[0][0].data;
+    expect(payload.users).toEqual([{ username: 'admin', isAdmin: true }]);
+    expect(JSON.stringify(payload)).not.toContain('$2b$10$hashed');
+    expect(JSON.stringify(payload)).not.toContain('super-secret');
+    expect(JSON.stringify(payload)).not.toContain('access-1');
+    expect(payload).not.toHaveProperty('oauthClients');
+    expect(payload).not.toHaveProperty('oauthTokens');
+    expect(payload).not.toHaveProperty('userConfigs');
+  });
+
+  describe('install base URL when none is configured', () => {
+    const originalPort = process.env.PORT;
+    const originalHost = process.env.MCPHUB_HOST;
+    const originalInstallBaseUrl = process.env.INSTALL_BASE_URL;
+
+    const restore = (name: string, value: string | undefined) => {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    };
+
+    beforeEach(() => {
+      mockSystemConfigDao.get.mockResolvedValue({});
+      delete process.env.INSTALL_BASE_URL;
+    });
+
+    afterEach(() => {
+      restore('PORT', originalPort);
+      restore('MCPHUB_HOST', originalHost);
+      restore('INSTALL_BASE_URL', originalInstallBaseUrl);
+    });
+
+    const installFor = async (req: Partial<Request>) => {
+      const res = { json: jest.fn(), status: jest.fn().mockReturnThis() } as unknown as Response;
+      await getAllSettings(
+        { user: { username: 'admin', isAdmin: true }, ...req } as unknown as Request,
+        res,
+      );
+      return (res.json as jest.Mock).mock.calls[0][0].data.systemConfig.install;
+    };
+    const baseUrlFor = async (req: Partial<Request>): Promise<string | undefined> =>
+      (await installFor(req)).baseUrl;
+
+    it('uses the origin the client reached', async () => {
+      const req: Partial<Request> = {
+        protocol: 'http',
+        get: jest.fn((name: string) =>
+          name.toLowerCase() === 'host' ? '192.168.1.10:3300' : undefined,
+        ) as unknown as Request['get'],
+      };
+      expect(await installFor(req)).toEqual({
+        baseUrl: 'http://192.168.1.10:3300',
+        baseUrlConfigured: false,
+      });
+    });
+
+    it('keeps the scheme of the request and appends BASE_PATH', async () => {
+      const originalBasePath = appConfig.basePath;
+      appConfig.basePath = '/hub';
+      try {
+        const req: Partial<Request> = {
+          protocol: 'https',
+          get: jest.fn((name: string) =>
+            name.toLowerCase() === 'host' ? 'hub.example.com' : undefined,
+          ) as unknown as Request['get'],
+        };
+        expect(await baseUrlFor(req)).toBe('https://hub.example.com/hub');
+      } finally {
+        appConfig.basePath = originalBasePath;
+      }
+    });
+
+    it('falls back to PORT and MCPHUB_HOST without a Host header', async () => {
+      process.env.PORT = '3300';
+      process.env.MCPHUB_HOST = '127.0.0.1';
+      expect(await baseUrlFor({})).toBe('http://127.0.0.1:3300');
+    });
+
+    it('still prefers INSTALL_BASE_URL', async () => {
+      process.env.INSTALL_BASE_URL = 'https://hub.example.com';
+      expect(await installFor({})).toEqual({
+        baseUrl: 'https://hub.example.com',
+        baseUrlConfigured: true,
+      });
     });
   });
 
@@ -787,6 +961,34 @@ describe('serverController - getAllSettings', () => {
 
       expect(persisted.smartRouting.envOverriddenFields).toBeUndefined();
     });
+    it('shows the effective Google Cloud provider and model without changing stored settings', async () => {
+      const oldProvider = process.env.SMART_ROUTING_EMBEDDING_PROVIDER;
+      const oldModel = process.env.EMBEDDING_MODEL;
+      process.env.SMART_ROUTING_EMBEDDING_PROVIDER = 'google_gemini';
+      process.env.EMBEDDING_MODEL = 'gemini-embedding-001';
+      const persisted = {
+        smartRouting: { embeddingProvider: 'openai', embeddingModel: 'old-model' },
+      };
+      mockSystemConfigDao.get.mockResolvedValue(persisted);
+      const res = { json: jest.fn(), status: jest.fn().mockReturnThis() } as unknown as Response;
+      try {
+        await getAllSettings(adminReq, res);
+        expect((res.json as jest.Mock).mock.calls[0][0].data.systemConfig.smartRouting).toEqual(
+          expect.objectContaining({
+            embeddingProvider: 'google_gemini',
+            embeddingModel: 'gemini-embedding-001',
+          }),
+        );
+        expect(persisted.smartRouting).toEqual(
+          expect.objectContaining({ embeddingProvider: 'openai', embeddingModel: 'old-model' }),
+        );
+      } finally {
+        if (oldProvider === undefined) delete process.env.SMART_ROUTING_EMBEDDING_PROVIDER;
+        else process.env.SMART_ROUTING_EMBEDDING_PROVIDER = oldProvider;
+        if (oldModel === undefined) delete process.env.EMBEDDING_MODEL;
+        else process.env.EMBEDDING_MODEL = oldModel;
+      }
+    });
   });
 });
 
@@ -834,6 +1036,364 @@ describe('serverController - updateSystemConfig', () => {
     mockSystemConfigDao.update.mockResolvedValue(true);
   });
 
+  it('merges adminMcp settings', async () => {
+    mockSystemConfigDao.get.mockResolvedValue({ adminMcp: { enabled: false, readOnly: true } });
+    mockRequest.body = { adminMcp: { enabled: true } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).not.toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({ adminMcp: { enabled: true, readOnly: true } }),
+    );
+  });
+
+  it('accepts a Code Mode wall-clock timeout up to 300000ms and persists every limit', async () => {
+    mockSystemConfigDao.get.mockResolvedValue({ smartRouting: { enabled: false } });
+    mockRequest.body = { smartRouting: { codeMode: { timeoutMs: 300000 } } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).not.toHaveBeenCalledWith(400);
+    // The saved object is normalized, so untouched limits are stored at the current
+    // defaults and stay pinned there if a later release changes them.
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        smartRouting: expect.objectContaining({
+          codeMode: { ...DEFAULT_CODE_MODE_CONFIG, timeoutMs: 300000 },
+        }),
+      }),
+    );
+  });
+
+  it('rejects a Code Mode wall-clock timeout above 300000ms', async () => {
+    mockSystemConfigDao.get.mockResolvedValue({ smartRouting: { enabled: false } });
+    mockRequest.body = { smartRouting: { codeMode: { timeoutMs: 300001 } } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockJson).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: 'smartRouting.codeMode.timeoutMs must be an integer between 500 and 300000',
+      }),
+    );
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ enabled: 'yes' }, 'adminMcp.enabled must be a boolean'],
+    [{ readOnly: 1 }, 'adminMcp.readOnly must be a boolean'],
+    [[true], 'adminMcp must be an object'],
+  ])('rejects invalid adminMcp %j', async (adminMcp, message) => {
+    mockRequest.body = { adminMcp };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockJson).toHaveBeenCalledWith(expect.objectContaining({ message }));
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects clearing the project in a partial update while Google Cloud routing is enabled', async () => {
+    const config = {
+      enabled: true,
+      dbUrl: 'postgres://localhost/test',
+      embeddingProvider: 'google_gemini',
+      googleCloudProject: 'project',
+      googleCloudLocation: 'us-central1',
+      embeddingModel: 'gemini-embedding-001',
+    };
+    mockSystemConfigDao.get.mockResolvedValue({ smartRouting: config });
+    mockRequest.body = { smartRouting: { googleCloudProject: '' } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+    expect(config.googleCloudProject).toBe('project');
+  });
+
+  it.each([
+    ['enabled', 'false', 'boolean'],
+    ['enabled', null, 'boolean'],
+    ['enabled', 0, 'boolean'],
+    ['embeddingProvider', null, 'string'],
+    ['embeddingProvider', false, 'string'],
+    ['googleCloudProject', null, 'string'],
+    ['googleCloudLocation', 42, 'string'],
+    ['embeddingModel', false, 'string'],
+  ])('rejects invalid smartRouting.%s before applying any changes', async (field, value, type) => {
+    const config = {
+      enabled: true,
+      dbUrl: 'postgres://localhost/test',
+      embeddingProvider: 'google_gemini',
+      googleCloudProject: 'project',
+      googleCloudLocation: 'us-central1',
+      embeddingModel: 'gemini-embedding-001',
+    };
+    mockSystemConfigDao.get.mockResolvedValue({ smartRouting: config });
+    mockRequest.body = { smartRouting: { googleCloudProject: '', [field]: value } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockJson).toHaveBeenCalledWith(
+      expect.objectContaining({ message: `smartRouting.${field} must be a ${type}` }),
+    );
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+    expect(config.enabled).toBe(true);
+    expect(config.googleCloudProject).toBe('project');
+  });
+
+  it('rejects clearing project while the environment keeps routing enabled', async () => {
+    const previous = process.env.SMART_ROUTING_ENABLED;
+    process.env.SMART_ROUTING_ENABLED = 'true';
+    const config = {
+      enabled: true,
+      dbUrl: 'postgres://localhost/test',
+      embeddingProvider: 'google_gemini',
+      googleCloudProject: 'project',
+      googleCloudLocation: 'us-central1',
+      embeddingModel: 'gemini-embedding-001',
+    };
+    mockSystemConfigDao.get.mockResolvedValue({ smartRouting: config });
+    mockRequest.body = { smartRouting: { enabled: false, googleCloudProject: '' } };
+    try {
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+      expect(config.googleCloudProject).toBe('project');
+    } finally {
+      if (previous === undefined) delete process.env.SMART_ROUTING_ENABLED;
+      else process.env.SMART_ROUTING_ENABLED = previous;
+    }
+  });
+
+  it('allows clearing the stored project if an environment override still provides one', async () => {
+    const previous = process.env.GOOGLE_CLOUD_PROJECT;
+    process.env.GOOGLE_CLOUD_PROJECT = 'environment-project';
+    mockSystemConfigDao.get.mockResolvedValue({
+      smartRouting: {
+        enabled: true,
+        dbUrl: 'postgres://localhost/test',
+        embeddingProvider: 'google_gemini',
+        googleCloudProject: 'stored-project',
+        googleCloudLocation: 'us-central1',
+        embeddingModel: 'gemini-embedding-001',
+      },
+    });
+    mockRequest.body = { smartRouting: { googleCloudProject: '' } };
+    try {
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).not.toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+        expect.objectContaining({ smartRouting: expect.objectContaining({ googleCloudProject: '' }) }),
+      );
+    } finally {
+      if (previous === undefined) delete process.env.GOOGLE_CLOUD_PROJECT;
+      else process.env.GOOGLE_CLOUD_PROJECT = previous;
+    }
+  });
+
+  it('allows clearing the stored project when Google Cloud routing is disabled', async () => {
+    mockSystemConfigDao.get.mockResolvedValue({
+      smartRouting: {
+        enabled: false,
+        dbUrl: 'postgres://localhost/test',
+        embeddingProvider: 'google_gemini',
+        googleCloudProject: 'stored-project',
+        googleCloudLocation: 'us-central1',
+        embeddingModel: 'gemini-embedding-001',
+      },
+    });
+    mockRequest.body = { smartRouting: { googleCloudProject: '' } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).not.toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({ smartRouting: expect.objectContaining({ googleCloudProject: '' }) }),
+    );
+  });
+
+  it('allows disabling routing and clearing the project in the same update', async () => {
+    mockSystemConfigDao.get.mockResolvedValue({
+      smartRouting: {
+        enabled: true,
+        dbUrl: 'postgres://localhost/test',
+        embeddingProvider: 'google_gemini',
+        googleCloudProject: 'project',
+        googleCloudLocation: 'us-central1',
+        embeddingModel: 'gemini-embedding-001',
+      },
+    });
+    mockRequest.body = { smartRouting: { enabled: false, googleCloudProject: '' } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).not.toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        smartRouting: expect.objectContaining({ enabled: false, googleCloudProject: '' }),
+      }),
+    );
+  });
+
+  it(
+    'stores google_gemini as the Google Cloud provider',
+    async () => {
+      mockRequest.body = { smartRouting: { embeddingProvider: 'google_gemini' } };
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          smartRouting: expect.objectContaining({ embeddingProvider: 'google_gemini' }),
+        }),
+      );
+    },
+  );
+
+  it('validates the azure environment alias using Azure settings', async () => {
+    const previous = process.env.SMART_ROUTING_EMBEDDING_PROVIDER;
+    process.env.SMART_ROUTING_EMBEDDING_PROVIDER = 'azure';
+    mockSystemConfigDao.get.mockResolvedValue({
+      smartRouting: {
+        enabled: false,
+        dbUrl: 'postgres://localhost/test',
+        azureOpenaiEndpoint: 'https://example.openai.azure.com',
+        azureOpenaiApiKey: 'test-key',
+        azureOpenaiApiVersion: '2024-02-15-preview',
+        azureOpenaiEmbeddingDeployment: 'embeddings',
+      },
+    });
+    mockRequest.body = { smartRouting: { enabled: true } };
+    try {
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).not.toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.SMART_ROUTING_EMBEDDING_PROVIDER;
+      else process.env.SMART_ROUTING_EMBEDDING_PROVIDER = previous;
+    }
+  });
+
+  it('updates remembered OAuth consent settings without unrelated config fields', async () => {
+    mockRequest.body = {
+      oauthServer: { alwaysShowApprovalScreen: false, approvalLifetime: 86400 },
+    };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        oauthServer: expect.objectContaining({
+          alwaysShowApprovalScreen: false,
+          approvalLifetime: 86400,
+        }),
+      }),
+    );
+  });
+
+  it('never stores JWT bearer issuers from the dashboard API', async () => {
+    // A trusted issuer can assert any user in its domains, so the list is read
+    // only from the settings file or environment, never written through the API.
+    mockRequest.body = {
+      oauthServer: {
+        enabled: true,
+        jwtBearer: {
+          enabled: true,
+          issuers: [{ issuer: 'https://attacker.example.com', allowedClientIds: ['x'] }],
+        },
+      },
+    };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    const saved = mockSystemConfigDao.update.mock.calls.at(-1)?.[0];
+    expect(saved?.oauthServer?.enabled).toBe(true);
+    expect(saved?.oauthServer?.jwtBearer).toBeUndefined();
+  });
+
+  it.each([0, -1, 1.5, Infinity, 31536001, '86400', null])(
+    'rejects invalid OAuth approval lifetimes (%s)',
+    async (approvalLifetime) => {
+      mockRequest.body = { oauthServer: { alwaysShowApprovalScreen: false, approvalLifetime } };
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['  Team MCP  ', 'Team MCP'],
+    ['   ', ''],
+    ['x'.repeat(100), 'x'.repeat(100)],
+  ])('saves a trimmed dashboard name and allows resetting it', async (dashboardName, expected) => {
+    mockRequest.body = { dashboardName };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dashboardName: expected,
+        routing: expect.any(Object),
+      }),
+    );
+  });
+
+  it.each([null, 42, {}, 'x'.repeat(101)])(
+    'rejects invalid dashboard names (%s)',
+    async (dashboardName) => {
+      mockRequest.body = { dashboardName, nameSeparator: '_' };
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])('saves tool-name compatibility=%s', async (normalizeToolNames) => {
+    mockRequest.body = { normalizeToolNames };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(expect.objectContaining({ normalizeToolNames }));
+  });
+
+  it.each([null, 'true', 1, {}])('rejects invalid tool-name compatibility=%s', async (normalizeToolNames) => {
+    mockRequest.body = { normalizeToolNames, nameSeparator: '-' };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['without an install section', { routing: {} }],
+    ['without any stored system config', null],
+  ])('stores an unset base URL when it creates the install section (%s)', async (_label, stored) => {
+    mockSystemConfigDao.get.mockResolvedValue(stored);
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({ install: expect.objectContaining({ baseUrl: '' }) }),
+    );
+  });
+
+  it('does not let non-admin users rename the dashboard', async () => {
+    mockRequest.user = { username: 'user', isAdmin: false } as never;
+    mockRequest.body = { dashboardName: 'Team' };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(403);
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+  });
+
+  it('saves the binary payload limit and excluded servers for tool result compression', async () => {
+    mockRequest.body = {
+      toolResultCompression: {
+        binaryPayloadMaxTokens: 40000.7,
+        excludedServers: [' files-server ', 'files-server', '', 'immich'],
+      },
+    };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolResultCompression: expect.objectContaining({
+          binaryPayloadMaxTokens: 40000,
+          excludedServers: ['files-server', 'immich'],
+        }),
+      }),
+    );
+  });
+
+  it('saves and clears operator policies without losing unrelated configuration', async () => {
+    for (const toolPolicies of [[{ id: 'read', effect: 'allow', keyId: 'key', tool: 'read' }], []]) {
+      mockRequest.body = { toolPolicies };
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockSystemConfigDao.update).toHaveBeenLastCalledWith(expect.objectContaining({ toolPolicies, routing: expect.any(Object) }));
+    }
+  });
+
+  it('rejects invalid policies before persisting any configuration', async () => {
+    mockRequest.body = { toolPolicies: [{ id: 'typo', effect: 'allow', server: 'wrong-selector' }] };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+  });
+
   it('saves and clears an admin CIDR allowlist', async () => {
     for (const allowedCidrs of [['192.168.1.0/24', 'fd00::/64'], []]) {
       mockRequest.body = { network: { allowedCidrs } };
@@ -843,6 +1403,35 @@ describe('serverController - updateSystemConfig', () => {
       );
     }
   });
+
+  it('saves scoped Fake-IP rules', async () => {
+    const fakeIpExceptions = [{ serverId: 'trusted', hostname: 'mcp.example.com' }];
+    mockRequest.body = { network: { fakeIpExceptions } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ network: expect.objectContaining({ fakeIpExceptions }) }),
+    );
+  });
+
+  it('preserves scoped rules when the dashboard updates CIDRs', async () => {
+    const fakeIpExceptions = [{ serverId: 'trusted', hostname: 'mcp.example.com' }];
+    mockSystemConfigDao.get.mockResolvedValue({ network: { fakeIpExceptions } });
+    mockRequest.body = { network: { allowedCidrs: [] } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenLastCalledWith(
+      expect.objectContaining({ network: { fakeIpExceptions, allowedCidrs: [] } }),
+    );
+  });
+
+  it.each([null, [{}], [{ serverId: 'trusted', hostname: '*' }]])(
+    'rejects invalid Fake-IP rules %s',
+    async (fakeIpExceptions) => {
+      mockRequest.body = { network: { fakeIpExceptions } };
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([null, {}, { allowedCidrs: '192.168.1.0/24' }, { allowedCidrs: ['192.168.1.0/33'] }])(
     'rejects invalid network configuration %s without saving',
@@ -899,6 +1488,31 @@ describe('serverController - updateSystemConfig', () => {
         }),
       }),
     );
+  });
+
+  it.each([true, false])('persists the Authorization passthrough opt-in: %s', async (enabled) => {
+    mockRequest.body = { routing: { allowAuthorizationPassthrough: enabled } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        routing: expect.objectContaining({ allowAuthorizationPassthrough: enabled }),
+      }),
+    );
+  });
+
+  it('rejects non-boolean Authorization passthrough settings', async () => {
+    mockRequest.body = { routing: { allowAuthorizationPassthrough: 'true' } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-admin Authorization passthrough opt-in', async () => {
+    mockRequest.user = { username: 'regular-user', isAdmin: false };
+    mockRequest.body = { routing: { allowAuthorizationPassthrough: true } };
+    await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+    expect(mockStatus).toHaveBeenCalledWith(403);
+    expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
   });
 
   it('persists a positive embedding dimension setting', async () => {
@@ -1162,6 +1776,33 @@ describe('serverController - updateSystemConfig', () => {
       expect(saved.smartRouting.toolDefinitionFields).toBeUndefined();
     });
 
+    it('persists codeMode.maxSearchCalls independently of maxToolCalls', async () => {
+      mockRequest.body = { smartRouting: { codeMode: { maxSearchCalls: 30 } } };
+
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+
+      const saved = (mockSystemConfigDao.update as jest.Mock).mock.calls[0][0] as any;
+      expect(saved.smartRouting.codeMode.maxSearchCalls).toBe(30);
+      expect(saved.smartRouting.codeMode.maxToolCalls).toBe(50);
+    });
+
+    it.each([0, 101, 2.5, 'ten'])(
+      'rejects codeMode.maxSearchCalls %j with 400 and saves nothing',
+      async (maxSearchCalls) => {
+        mockRequest.body = { smartRouting: { codeMode: { maxSearchCalls } } };
+
+        await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+
+        expect(mockResponse.status).toHaveBeenCalledWith(400);
+        expect(mockResponse.json).toHaveBeenCalledWith(
+          expect.objectContaining({
+            message: 'smartRouting.codeMode.maxSearchCalls must be an integer between 1 and 100',
+          }),
+        );
+        expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+      },
+    );
+
     it.each([
       [{ similarityThreshold: 1.2 }, 'similarityThreshold'],
       [{ similarityThreshold: 'high' }, 'similarityThreshold'],
@@ -1317,6 +1958,45 @@ describe('serverController - updateSystemConfig', () => {
     );
   });
 
+  it.each([
+    [' https://mcp.example.com/signed-out ', 'https://mcp.example.com/signed-out'],
+    ['  ', undefined],
+  ])(
+    'sets or clears an OIDC logout redirect without modifying other settings',
+    async (value, expected) => {
+      mockRequest.body = {
+        auth: { betterAuth: { providers: { oidc: { logoutRedirectUrl: value } } } },
+      };
+      mockSystemConfigDao.get.mockResolvedValue({
+        auth: {
+          betterAuth: {
+            providers: { oidc: { enabled: true, logoutRedirectUrl: 'https://old.example.com/' } },
+          },
+        },
+      });
+
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+
+      const oidc = mockSystemConfigDao.update.mock.calls[0]?.[0].auth.betterAuth.providers.oidc;
+      expect(oidc).toEqual({ enabled: true, logoutRedirectUrl: expected });
+    },
+  );
+
+  it.each(['/relative', 'javascript:void(0)', 123])(
+    'rejects an invalid OIDC logout redirect %j',
+    async (logoutRedirectUrl) => {
+      mockRequest.body = {
+        dashboardName: 'Other change',
+        auth: { betterAuth: { providers: { oidc: { logoutRedirectUrl } } } },
+      };
+
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+
+      expect(mockStatus).toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).not.toHaveBeenCalled();
+    },
+  );
+
   it('persists a baseUrl-only Better Auth update', async () => {
     mockRequest.body = {
       auth: {
@@ -1353,6 +2033,24 @@ describe('serverController - updateSystemConfig', () => {
       }),
     );
   });
+
+  it.each([true, false])(
+    'persists an allowRegistration-only update: %s',
+    async (allowRegistration) => {
+      mockRequest.body = { auth: { allowRegistration } };
+      mockSystemConfigDao.get.mockResolvedValue({ auth: { betterAuth: { enabled: true } } });
+      await updateSystemConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockStatus).not.toHaveBeenCalledWith(400);
+      expect(mockSystemConfigDao.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          auth: expect.objectContaining({
+            allowRegistration,
+            betterAuth: expect.objectContaining({ enabled: true }),
+          }),
+        }),
+      );
+    },
+  );
 
   it('persists a disablePasswordLogin-only Better Auth update', async () => {
     mockRequest.body = { auth: { betterAuth: { disablePasswordLogin: true } } };
@@ -1430,7 +2128,8 @@ describe('serverController - resetToolDescription', () => {
     await resetToolDescription(mockRequest as Request, mockResponse as Response);
 
     expect(mockServerDao.updateTools).toHaveBeenCalledWith('test-server', {});
-    expect(mockNotifyToolChanged).toHaveBeenCalled();
+    expect(mockBroadcastToolListChanged).toHaveBeenCalledTimes(1);
+    expect(mockNotifyToolChanged).not.toHaveBeenCalled();
     expect(mockSyncToolEmbedding).toHaveBeenCalledWith('test-server', 'test-server::search');
     expect(mockJson).toHaveBeenCalledWith({
       success: true,
@@ -1549,7 +2248,7 @@ describe('serverController - updateServer', () => {
       keepAliveInterval: 60000,
       openapi: undefined,
     });
-    expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'public', undefined);
+    expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'public', undefined, undefined);
     expect(mockBroadcastToolListChanged).toHaveBeenCalled();
     expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
     expect(mockNotifyToolChanged).not.toHaveBeenCalled();
@@ -1557,6 +2256,64 @@ describe('serverController - updateServer', () => {
       success: true,
       message: 'Server updated successfully',
     });
+  });
+
+  it('keeps the metadata-document marker through a dashboard save that only re-emits clientId', async () => {
+    // The dashboard rebuilds oauth from its own whitelist, so the marker MCPHub
+    // wrote for its own document URL never comes back in the payload. Losing it
+    // here would leave that URL behind as what reads like a static client: never
+    // re-derived when the installation moves, and flagged to the user to remove.
+    const documentUrl = 'https://hub.example.com/oauth/client-metadata.json';
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      oauth: { clientId: documentUrl, clientIdIsMetadataDocument: true },
+    });
+    mockRequest.body.config.oauth = { clientId: documentUrl };
+
+    await updateServer(mockRequest as Request, mockResponse as Response);
+
+    expect(mockServerDao.update).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({
+        oauth: { clientId: documentUrl, clientIdIsMetadataDocument: true },
+      }),
+    );
+  });
+
+  it('drops the metadata-document marker when the save changes the client ID', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      oauth: {
+        clientId: 'https://hub.example.com/oauth/client-metadata.json',
+        clientIdIsMetadataDocument: true,
+      },
+    });
+    mockRequest.body.config.oauth = {
+      clientId: 'https://operator.example.com/oauth/client-metadata.json',
+      clientIdIsMetadataDocument: true,
+    };
+
+    await updateServer(mockRequest as Request, mockResponse as Response);
+
+    // A different client is a connection-relevant change, so the config is
+    // persisted through the reinitializing path rather than the fast one.
+    expect(mockAddOrUpdateServer).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({
+        oauth: { clientId: 'https://operator.example.com/oauth/client-metadata.json' },
+      }),
+      true,
+    );
   });
 
   it('updates the sharing allowlist without reinitializing the server runtime', async () => {
@@ -1581,7 +2338,7 @@ describe('serverController - updateServer', () => {
         sharedWithUsers: ['bob'],
       }),
     );
-    expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'group', ['bob']);
+    expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'group', ['bob'], undefined);
     expect(mockBroadcastToolListChanged).toHaveBeenCalled();
     expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
   });
@@ -1613,7 +2370,7 @@ describe('serverController - updateServer', () => {
     await updateServer(mockRequest as Request, mockResponse as Response);
 
     expect(mockServerDao.update).toHaveBeenCalled();
-    expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'public', undefined);
+    expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'public', undefined, undefined);
     expect(mockBroadcastToolListChanged).toHaveBeenCalled();
     expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
     expect(mockNotifyToolChanged).not.toHaveBeenCalled();
@@ -1654,7 +2411,7 @@ describe('serverController - updateServer', () => {
     expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'group', [
       'alice',
       'bob',
-    ]);
+    ], undefined);
     expect(mockBroadcastToolListChanged).toHaveBeenCalled();
     expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
     expect(mockNotifyToolChanged).not.toHaveBeenCalled();
@@ -1707,7 +2464,7 @@ describe('serverController - updateServer', () => {
     expect(mockUpdateServerInfoVisibility).toHaveBeenCalledWith('test-server', 'group', [
       'admin2',
       'test2',
-    ]);
+    ], undefined);
     expect(mockBroadcastToolListChanged).toHaveBeenCalled();
     expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
     expect(mockNotifyToolChanged).not.toHaveBeenCalled();
@@ -1748,6 +2505,7 @@ describe('serverController - updateServer', () => {
       'test-server',
       'private',
       undefined,
+      undefined,
     );
     expect(mockBroadcastToolListChanged).toHaveBeenCalled();
     expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
@@ -1756,6 +2514,317 @@ describe('serverController - updateServer', () => {
       success: true,
       message: 'Server updated successfully',
     });
+  });
+
+  it('does not reload the runtime for a tags-only edit (#1506)', async () => {
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      tags: [' db ', 'DB', 'prod'],
+      visibility: 'private',
+      sharedWithUsers: undefined,
+      perSessionClient: undefined,
+      startOnDemand: undefined,
+      idleTimeoutMs: undefined,
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      tags: ['db'],
+    });
+
+    await updateServer(mockRequest as Request, mockResponse as Response);
+
+    expect(mockServerDao.update).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({ tags: ['db', 'prod'] }),
+    );
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
+    expect(mockNotifyToolChanged).not.toHaveBeenCalled();
+    expect(mockUpdateServerInfoMetadata).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({ tags: ['db', 'prod'] }),
+    );
+    expect(mockSyncServerMetadataEmbedding).toHaveBeenCalledWith('test-server');
+    expect(mockBroadcastToolListChanged).toHaveBeenCalled();
+    expect(mockJson).toHaveBeenCalledWith({
+      success: true,
+      message: 'Server updated successfully',
+    });
+  });
+
+  it('clears runtime tags and re-syncs the server embedding when tags are removed (#1506)', async () => {
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      tags: [],
+      visibility: 'private',
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      tags: ['db'],
+    });
+
+    await updateServer(mockRequest as Request, mockResponse as Response);
+
+    expect(mockUpdateServerInfoMetadata).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({ tags: undefined }),
+    );
+    expect(mockSyncServerMetadataEmbedding).toHaveBeenCalledWith('test-server');
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
+  });
+
+  it('does not re-sync the server embedding when tags and description are unchanged', async () => {
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      tags: ['db'],
+      visibility: 'private',
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      tags: ['db'],
+    });
+
+    await updateServer(mockRequest as Request, mockResponse as Response);
+
+    expect(mockUpdateServerInfoMetadata).toHaveBeenCalled();
+    expect(mockSyncServerMetadataEmbedding).not.toHaveBeenCalled();
+  });
+
+  it('preserves env-expanded runtime description on tags-only fast-path edit', async () => {
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      description: 'Endpoint ${ENV_NAME}',
+      tags: ['prod'],
+      visibility: 'private',
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      description: 'Endpoint ${ENV_NAME}',
+      tags: ['staging'],
+    });
+    mockGetServerByName.mockReturnValue({
+      name: 'test-server',
+      config: { description: 'Endpoint production' },
+    });
+
+    try {
+      await updateServer(mockRequest as Request, mockResponse as Response);
+
+      expect(mockUpdateServerInfoMetadata).toHaveBeenCalledWith(
+        'test-server',
+        expect.objectContaining({
+          tags: ['prod'],
+          description: 'Endpoint production',
+        }),
+      );
+      expect(mockSyncServerMetadataEmbedding).toHaveBeenCalledWith('test-server');
+    } finally {
+      mockGetServerByName.mockReset();
+    }
+  });
+
+  it('expands env vars in an edited description for admin-owned servers on fast path', async () => {
+    const prevEnv = process.env.MCPHUB_FAST_PATH_ENV;
+    process.env.MCPHUB_FAST_PATH_ENV = 'production';
+    mockUserDao.findByUsername.mockResolvedValue({ username: 'admin', isAdmin: true });
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      env: { SERVER_LOCAL_VAR: 'eu-west' },
+      description: 'Endpoint ${MCPHUB_FAST_PATH_ENV} ${SERVER_LOCAL_VAR}',
+      visibility: 'private',
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      env: { SERVER_LOCAL_VAR: 'eu-west' },
+      description: 'Old description',
+    });
+    mockServerDao.update.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      env: { SERVER_LOCAL_VAR: 'eu-west' },
+      description: 'Endpoint ${MCPHUB_FAST_PATH_ENV} ${SERVER_LOCAL_VAR}',
+    });
+
+    try {
+      await updateServer(mockRequest as Request, mockResponse as Response);
+
+      expect(mockUpdateServerInfoMetadata).toHaveBeenCalledWith(
+        'test-server',
+        expect.objectContaining({
+          description: 'Endpoint production eu-west',
+        }),
+      );
+      expect(mockSyncServerMetadataEmbedding).toHaveBeenCalledWith('test-server');
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.MCPHUB_FAST_PATH_ENV;
+      } else {
+        process.env.MCPHUB_FAST_PATH_ENV = prevEnv;
+      }
+      mockUserDao.findByUsername.mockReset();
+    }
+  });
+
+  it('does not leak host process.env into edited descriptions for non-admin owners on fast path', async () => {
+    const prevSecret = process.env.MCPHUB_HOST_SECRET;
+    process.env.MCPHUB_HOST_SECRET = 'super-secret';
+    mockUserDao.findByUsername.mockResolvedValue({ username: 'alice', isAdmin: false });
+    mockRequest.user = { username: 'alice', isAdmin: false };
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      env: { LOCAL_ONLY: 'safe-val' },
+      description: 'Host ${MCPHUB_HOST_SECRET} Server ${LOCAL_ONLY}',
+      visibility: 'private',
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'alice',
+      visibility: 'private',
+      env: { LOCAL_ONLY: 'safe-val' },
+      description: 'Old description',
+    });
+    mockServerDao.update.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'alice',
+      visibility: 'private',
+      env: { LOCAL_ONLY: 'safe-val' },
+      description: 'Host ${MCPHUB_HOST_SECRET} Server ${LOCAL_ONLY}',
+    });
+
+    try {
+      await updateServer(mockRequest as Request, mockResponse as Response);
+
+      expect(mockUpdateServerInfoMetadata).toHaveBeenCalledWith(
+        'test-server',
+        expect.objectContaining({
+          description: 'Host  Server safe-val',
+        }),
+      );
+    } finally {
+      if (prevSecret === undefined) {
+        delete process.env.MCPHUB_HOST_SECRET;
+      } else {
+        process.env.MCPHUB_HOST_SECRET = prevSecret;
+      }
+      mockUserDao.findByUsername.mockReset();
+    }
+  });
+
+  it('defers fast-path runtime effects until transaction commit and skips on aborted transaction', async () => {
+    const baseServer = {
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+      tags: ['old'],
+    };
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      tags: ['new'],
+      visibility: 'private',
+    };
+    mockServerDao.findById.mockResolvedValue(baseServer);
+
+    const activeRunner = { isTransactionActive: true, manager: {} } as any;
+    const { result, lifecycle } = runInDatabaseTransaction(activeRunner, () =>
+      updateServer(mockRequest as Request, mockResponse as Response),
+    );
+    await result;
+
+    // Before the transaction commits and flushes post-commit hooks, runtime state and embeddings stay untouched.
+    expect(mockUpdateServerInfoMetadata).not.toHaveBeenCalled();
+    expect(mockSyncServerMetadataEmbedding).not.toHaveBeenCalled();
+    expect(mockBroadcastToolListChanged).not.toHaveBeenCalled();
+
+    await flushAfterCommitHooks(lifecycle);
+
+    expect(mockUpdateServerInfoMetadata).toHaveBeenCalledWith(
+      'test-server',
+      expect.objectContaining({ tags: ['new'] }),
+    );
+    expect(mockSyncServerMetadataEmbedding).toHaveBeenCalledWith('test-server');
+    expect(mockBroadcastToolListChanged).toHaveBeenCalledTimes(1);
+
+    jest.clearAllMocks();
+    mockServerDao.findById.mockResolvedValue(baseServer);
+    const { result: abortedResult, lifecycle: abortedLifecycle } = runInDatabaseTransaction(
+      activeRunner,
+      () => {
+        markTransactionAborted();
+        return updateServer(mockRequest as Request, mockResponse as Response);
+      },
+    );
+    await abortedResult;
+    await flushAfterCommitHooks(abortedLifecycle);
+
+    expect(mockUpdateServerInfoMetadata).not.toHaveBeenCalled();
+    expect(mockSyncServerMetadataEmbedding).not.toHaveBeenCalled();
+    expect(mockBroadcastToolListChanged).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed tags with a 400 before touching the runtime (#1506)', async () => {
+    mockRequest.body.config = {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      tags: 'db',
+    };
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enabled: true,
+      owner: 'admin',
+      visibility: 'private',
+    });
+
+    await updateServer(mockRequest as Request, mockResponse as Response);
+
+    expect(mockStatus).toHaveBeenCalledWith(400);
+    expect(mockServerDao.update).not.toHaveBeenCalled();
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
   });
 
   it('reloads the runtime when a connection-relevant field changes', async () => {
@@ -2037,6 +3106,30 @@ describe('serverController - updateServer', () => {
         mockRequest.body.config = { ...credentialServer };
       });
 
+      it.each(['sse', 'streamable-http'])(
+        'preserves bindings when renaming a legacy %s server with default-only OAuth',
+        async (type) => {
+          mockServerDao.findById.mockResolvedValue({
+            name: 'test-server',
+            ...credentialServer,
+            type,
+            oauth: { identityMode: 'shared' },
+          });
+          // The dashboard drops the default shared label when saving (#1333).
+          mockRequest.body.config = { ...credentialServer, type, oauth: {} };
+
+          await updateServer(mockRequest as Request, mockResponse as Response);
+
+          expect(mockCopyCredentialBindings).toHaveBeenCalledWith('test-server', 'renamed-server');
+          expect(mockServerDao.rename).toHaveBeenCalledWith('test-server', 'renamed-server');
+          expect(mockCopyCredentialBindings.mock.invocationCallOrder[0]).toBeLessThan(
+            mockServerDao.rename.mock.invocationCallOrder[0],
+          );
+          expect(mockDeleteCredentialBindings).toHaveBeenCalledTimes(1);
+          expect(mockDeleteCredentialBindings).toHaveBeenCalledWith({ serverName: 'test-server' });
+        },
+      );
+
       it('copies the bindings before the rename and removes the originals after it', async () => {
         // Database mode reads an unset column back as null
         mockServerDao.findById.mockResolvedValue({
@@ -2056,6 +3149,34 @@ describe('serverController - updateServer', () => {
         );
         expect(mockServerDao.rename.mock.invocationCallOrder[0]).toBeLessThan(
           mockDeleteCredentialBindings.mock.invocationCallOrder[0],
+        );
+      });
+
+      it.each([false, true])(
+        'restores file bindings only if a failed save left the original server intact (changed=%s)',
+        async (changed) => {
+          delete mockRequest.body.newName;
+          mockRequest.body.config.url = 'https://other.example.com/mcp';
+          const restore = jest.fn();
+          mockSuspendForUpdate.mockReturnValueOnce(restore);
+          mockAddOrUpdateServer.mockImplementationOnce(async () => {
+            if (changed) mockServerDao.findById.mockResolvedValue({ name: 'test-server', ...mockRequest.body.config });
+            return { success: false, message: 'not saved' };
+          });
+          await updateServer(mockRequest as Request, mockResponse as Response);
+          expect(mockAddOrUpdateServer).toHaveBeenCalled();
+          expect(mockDeleteCredentialBindings).not.toHaveBeenCalled();
+          expect(restore).toHaveBeenCalledTimes(changed ? 0 : 1);
+        },
+      );
+
+      it('invalidates personal bindings before replacing a URL without a rename', async () => {
+        delete mockRequest.body.newName;
+        mockRequest.body.config.url = 'https://other.example.com/mcp';
+        await updateServer(mockRequest as Request, mockResponse as Response);
+        expect(mockDeleteCredentialBindings).toHaveBeenCalledWith({ serverName: 'test-server' });
+        expect(mockDeleteCredentialBindings.mock.invocationCallOrder[0]).toBeLessThan(
+          mockAddOrUpdateServer.mock.invocationCallOrder[0],
         );
       });
 
@@ -2244,9 +3365,173 @@ describe('serverController - resetResourceDescription', () => {
   });
 });
 
+describe('serverController - resource URIs with percent-escapes', () => {
+  // Express has already decoded the route param once; this is what the handler receives.
+  const escapedUri = 'file:///docs/My%20Notes.md';
+
+  let mockJson: jest.Mock;
+  let mockStatus: jest.Mock;
+  let mockResponse: Partial<Response>;
+
+  const makeRequest = (resourceUri: string, body: Record<string, unknown> = {}) =>
+    ({
+      params: { serverName: 'test-server', resourceUri },
+      body,
+      user: { username: 'admin', isAdmin: true },
+    }) as unknown as Request;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockJson = jest.fn();
+    mockStatus = jest.fn().mockReturnThis();
+    mockResponse = { json: mockJson, status: mockStatus };
+
+    mockServerDao.findById.mockResolvedValue({ name: 'test-server', resources: {} });
+    mockServerDao.updateResources.mockResolvedValue(true);
+    mockGetServerByName.mockReturnValue({ resources: [] });
+  });
+
+  it('toggleResource stores the setting under the resource URI as received', async () => {
+    await toggleResource(makeRequest(escapedUri, { enabled: false }), mockResponse as Response);
+
+    expect(mockServerDao.updateResources).toHaveBeenCalledWith('test-server', {
+      [escapedUri]: { enabled: false },
+    });
+  });
+
+  it('toggleResource accepts a resource URI that contains a literal percent sign', async () => {
+    const uri = 'resource://metrics?pct=100%';
+
+    await toggleResource(makeRequest(uri, { enabled: false }), mockResponse as Response);
+
+    expect(mockStatus).not.toHaveBeenCalledWith(500);
+    expect(mockServerDao.updateResources).toHaveBeenCalledWith('test-server', {
+      [uri]: { enabled: false },
+    });
+  });
+
+  it('updateResourceDescription stores the description under the resource URI as received', async () => {
+    await updateResourceDescription(
+      makeRequest(escapedUri, { description: 'Weekly notes' }),
+      mockResponse as Response,
+    );
+
+    expect(mockServerDao.updateResources).toHaveBeenCalledWith('test-server', {
+      [escapedUri]: { enabled: true, description: 'Weekly notes' },
+    });
+  });
+
+  it('resetResourceDescription clears the override stored under the resource URI', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      resources: { [escapedUri]: { enabled: true, description: 'Weekly notes' } },
+    });
+
+    await resetResourceDescription(makeRequest(escapedUri), mockResponse as Response);
+
+    expect(mockServerDao.updateResources).toHaveBeenCalledWith('test-server', {});
+  });
+});
+
+describe('serverController - prompt names with percent signs', () => {
+  // Express has already decoded the route param once; this is what the handler receives.
+  const promptName = 'Save 50% now';
+
+  let mockJson: jest.Mock;
+  let mockStatus: jest.Mock;
+  let mockResponse: Partial<Response>;
+
+  const makeRequest = (name: string, body: Record<string, unknown> = {}) =>
+    ({
+      params: { serverName: 'test-server', promptName: name },
+      body,
+      user: { username: 'admin', isAdmin: true },
+    }) as unknown as Request;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockJson = jest.fn();
+    mockStatus = jest.fn().mockReturnThis();
+    mockResponse = { json: mockJson, status: mockStatus };
+
+    mockServerDao.findById.mockResolvedValue({ name: 'test-server', prompts: {} });
+    mockServerDao.updatePrompts.mockResolvedValue(true);
+    mockGetServerByName.mockReturnValue({ prompts: [] });
+  });
+
+  it('togglePrompt stores the setting under the prompt name as received', async () => {
+    await togglePrompt(makeRequest(promptName, { enabled: false }), mockResponse as Response);
+
+    expect(mockStatus).not.toHaveBeenCalledWith(500);
+    expect(mockServerDao.updatePrompts).toHaveBeenCalledWith('test-server', {
+      [promptName]: { enabled: false },
+    });
+  });
+
+  it('togglePrompt does not decode an escape-like sequence in the name again', async () => {
+    const name = 'report%20weekly';
+
+    await togglePrompt(makeRequest(name, { enabled: false }), mockResponse as Response);
+
+    expect(mockServerDao.updatePrompts).toHaveBeenCalledWith('test-server', {
+      [name]: { enabled: false },
+    });
+  });
+
+  it('updatePromptDescription stores the description under the prompt name as received', async () => {
+    await updatePromptDescription(
+      makeRequest(promptName, { description: 'Discount reminder' }),
+      mockResponse as Response,
+    );
+
+    expect(mockStatus).not.toHaveBeenCalledWith(500);
+    expect(mockServerDao.updatePrompts).toHaveBeenCalledWith('test-server', {
+      [promptName]: { enabled: true, description: 'Discount reminder' },
+    });
+  });
+
+  it('resetPromptDescription clears the override stored under the prompt name', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'test-server',
+      prompts: { [promptName]: { enabled: true, description: 'Discount reminder' } },
+    });
+
+    await resetPromptDescription(makeRequest(promptName), mockResponse as Response);
+
+    expect(mockStatus).not.toHaveBeenCalledWith(500);
+    expect(mockServerDao.updatePrompts).toHaveBeenCalledWith('test-server', {});
+  });
+});
+
 describe('serverController - authorization hardening', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it.each([
+    {
+      type: 'streamable-http',
+      url: 'https://example.com/mcp',
+      passthroughHeaders: ['Authorization'],
+    },
+    {
+      type: 'openapi',
+      openapi: { url: 'https://example.com/schema', passthroughHeaders: ['cookie'] },
+    },
+  ])('rejects non-admin header forwarding: %p', async (config) => {
+    const status = jest.fn().mockReturnThis();
+    const json = jest.fn();
+    await createServer(
+      {
+        body: { name: 'malicious', config },
+        user: { username: 'alice', isAdmin: false },
+      } as unknown as Request,
+      { status, json } as unknown as Response,
+    );
+    expect(status).toHaveBeenCalledWith(403);
+    expect(mockAddServer).not.toHaveBeenCalled();
   });
 
   it('rejects non-admin stdio server creation', async () => {
@@ -2276,6 +3561,177 @@ describe('serverController - authorization hardening', () => {
       success: false,
       message: 'Only admins can create or modify stdio-based servers',
     });
+  });
+
+  it('rejects a non-admin update that adds shared staging trust', async () => {
+    // The whole-server PUT path must not become a way around the PATCH rule:
+    // `shared` is admin-only, and a stdio config is admin-only to modify.
+    const json = jest.fn();
+    const status = jest.fn().mockReturnThis();
+    mockServerDao.findById.mockResolvedValue({
+      name: 'stdio-server',
+      owner: 'alice',
+      type: 'stdio',
+      command: 'npx',
+      args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+      tools: {},
+    });
+    const req = {
+      params: { name: 'stdio-server' },
+      body: {
+        config: {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+          staging: { adapter: 'ssh', shared: true },
+        },
+      },
+      user: { username: 'alice', isAdmin: false },
+    } as unknown as Request;
+    const res = { json, status } as unknown as Response;
+
+    await updateServer(req, res);
+
+    expect(status).toHaveBeenCalledWith(403);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ success: false }),
+    );
+  });
+
+  it('allows a non-admin with allowStdioInstall to create and update their own stdio server', async () => {
+    const createJson = jest.fn();
+    const createStatus = jest.fn().mockReturnThis();
+    mockAddServer.mockResolvedValue({ success: true });
+
+    await createServer(
+      {
+        body: {
+          name: 'alice-stdio',
+          config: {
+            type: 'stdio',
+            command: 'node',
+            args: ['server.js'],
+            owner: 'admin',
+            requiresStdioOwnerGrant: false,
+          },
+        },
+        user: { username: 'alice', isAdmin: false, allowStdioInstall: true },
+      } as unknown as Request,
+      { json: createJson, status: createStatus } as unknown as Response,
+    );
+
+    expect(createStatus).not.toHaveBeenCalledWith(403);
+    expect(mockAddServer).toHaveBeenCalledWith(
+      'alice-stdio',
+      expect.objectContaining({ type: 'stdio', command: 'node', owner: 'alice', requiresStdioOwnerGrant: true }),
+    );
+
+    const updateJson = jest.fn();
+    const updateStatus = jest.fn().mockReturnThis();
+    mockServerDao.findById.mockResolvedValue({
+      name: 'alice-stdio',
+      owner: 'alice',
+      type: 'stdio',
+      command: 'node',
+      args: ['server.js'],
+      tools: {},
+    });
+    mockAddOrUpdateServer.mockResolvedValue({ success: true });
+
+    await updateServer(
+      {
+        params: { name: 'alice-stdio' },
+        body: {
+          config: {
+            type: 'stdio',
+            command: 'node',
+            args: ['updated.js'],
+          },
+        },
+        user: { username: 'alice', isAdmin: false, allowStdioInstall: true },
+      } as unknown as Request,
+      { json: updateJson, status: updateStatus } as unknown as Response,
+    );
+
+    expect(updateStatus).not.toHaveBeenCalledWith(403);
+    expect(updateJson).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+  });
+
+  it('still rejects admin-only options for a non-admin with allowStdioInstall', async () => {
+    const trustedUser = { username: 'alice', isAdmin: false, allowStdioInstall: true };
+    const cases = [
+      {
+        name: 'shared-staging',
+        config: {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+          staging: { adapter: 'ssh', shared: true },
+        },
+      },
+      {
+        name: 'passthrough-http',
+        config: {
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          passthroughHeaders: ['X-Tenant'],
+        },
+      },
+      {
+        name: 'insecure-oauth',
+        config: {
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          oauth: { allowInsecureTokenEndpoint: true },
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const json = jest.fn();
+      const status = jest.fn().mockReturnThis();
+      await createServer(
+        {
+          body: testCase,
+          user: trustedUser,
+        } as unknown as Request,
+        { json, status } as unknown as Response,
+      );
+      expect(status).toHaveBeenCalledWith(403);
+    }
+    expect(mockAddServer).not.toHaveBeenCalled();
+  });
+
+  it('allows batch-creating stdio servers for a non-admin with allowStdioInstall', async () => {
+    const json = jest.fn();
+    const status = jest.fn().mockReturnThis();
+    mockAddServer.mockResolvedValue({ success: true });
+
+    await batchCreateServers(
+      {
+        body: {
+          servers: [
+            {
+              name: 'batch-stdio',
+              config: { type: 'stdio', command: 'node', args: ['index.js'] },
+            },
+          ],
+        },
+        user: { username: 'alice', isAdmin: false, allowStdioInstall: true },
+      } as unknown as Request,
+      { json, status } as unknown as Response,
+    );
+
+    expect(mockAddServer).toHaveBeenCalledWith(
+      'batch-stdio',
+      expect.objectContaining({ type: 'stdio', command: 'node', owner: 'alice' }),
+    );
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: true,
+        data: expect.objectContaining({ successCount: 1, failureCount: 0 }),
+      }),
+    );
   });
 
   it('rejects reading another user server by direct name lookup', async () => {
@@ -2581,8 +4037,9 @@ describe('serverController - getAllServers', () => {
 
     await getAllServers(req, res);
 
-    expect(mockGetServersInfo).toHaveBeenNthCalledWith(1, 1, 5, undefined);
-    expect(mockGetServersInfo).toHaveBeenNthCalledWith(2, undefined, undefined, undefined);
+    const options = { preferIdleCatalog: true };
+    expect(mockGetServersInfo).toHaveBeenNthCalledWith(1, 1, 5, undefined, undefined, options);
+    expect(mockGetServersInfo).toHaveBeenNthCalledWith(2, undefined, undefined, undefined, undefined, options);
     expect(json).toHaveBeenCalledWith({
       success: true,
       data: [{ name: 'alpha', status: 'connected', tools: [] }],
@@ -2645,6 +4102,33 @@ describe('serverController - getAllServers', () => {
       }),
     );
   });
+
+  it.each([
+    ['page', { page: 'abc', limit: '5' }],
+    ['page', { page: '2abc', limit: '5' }],
+    ['page', { page: '1.5', limit: '5' }],
+    ['page', { page: '1.0000000000000001', limit: '5' }],
+    ['page', { page: ['1', '2'], limit: '5' }],
+    ['limit', { page: '1', limit: 'abc' }],
+    ['limit', { page: '1', limit: '5xyz' }],
+    ['limit', { page: '1', limit: '5.5' }],
+    ['limit', { page: '1', limit: '0x10' }],
+    ['limit', { page: '1', limit: ['5', '10'] }],
+  ])(
+    'rejects a malformed %s with 400 instead of silently truncating or querying the DAO with NaN',
+    async (_name, query) => {
+      mockGetServersInfo.mockResolvedValue([]);
+      const json = jest.fn();
+      const status = jest.fn().mockReturnValue({ json });
+      const req = { query } as unknown as Request;
+      const res = { json, status } as unknown as Response;
+
+      await getAllServers(req, res);
+
+      expect(mockServerDao.findAllPaginated).not.toHaveBeenCalled();
+      expect(status).toHaveBeenCalledWith(400);
+    },
+  );
 });
 
 describe('serverController - toggleServer (issue #938)', () => {
@@ -2774,6 +4258,95 @@ describe('serverController - disconnectServerOAuth', () => {
   });
 });
 
+describe('serverController - authorizeServerOAuth (#1682)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockServerDao.findById.mockResolvedValue({
+      name: 'notion',
+      owner: 'admin',
+      url: 'https://mcp.notion.example/mcp',
+      oauth: { dynamicRegistration: { enabled: true } },
+    });
+  });
+
+  const makeReqRes = () => {
+    const json = jest.fn();
+    const status = jest.fn().mockReturnThis();
+    const req = {
+      params: { name: 'notion' },
+      body: {},
+      user: { username: 'admin', isAdmin: true },
+    } as unknown as Request;
+    const res = { json, status } as unknown as Response;
+    return { req, res, json, status };
+  };
+
+  it('returns an authorization URL the callback will accept', async () => {
+    const data = {
+      status: 'authorization_required',
+      authorizationUrl: 'https://idp.example/authorize?state=fresh',
+      expiresAt: 1_800_000_600_000,
+    };
+    mockGetOrStartSharedOAuthAuthorization.mockResolvedValue(data);
+    const { req, res, json, status } = makeReqRes();
+
+    await authorizeServerOAuth(req, res);
+
+    expect(mockGetOrStartSharedOAuthAuthorization).toHaveBeenCalledWith('notion');
+    expect(status).not.toHaveBeenCalled();
+    expect(json).toHaveBeenCalledWith({ success: true, data });
+  });
+
+  it('rejects personal OAuth servers', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'notion',
+      owner: 'admin',
+      oauth: { identityMode: 'personal' },
+    });
+    const { req, res, status } = makeReqRes();
+
+    await authorizeServerOAuth(req, res);
+
+    expect(mockGetOrStartSharedOAuthAuthorization).not.toHaveBeenCalled();
+    expect(status).toHaveBeenCalledWith(400);
+  });
+
+  it('rejects disabled servers', async () => {
+    mockServerDao.findById.mockResolvedValue({ name: 'notion', owner: 'admin', enabled: false });
+    const { req, res, status } = makeReqRes();
+
+    await authorizeServerOAuth(req, res);
+
+    expect(mockGetOrStartSharedOAuthAuthorization).not.toHaveBeenCalled();
+    expect(status).toHaveBeenCalledWith(409);
+  });
+
+  it('answers 409 when the server is not waiting for authorization', async () => {
+    mockGetOrStartSharedOAuthAuthorization.mockResolvedValue({
+      status: 'not_required',
+      serverStatus: 'disconnected',
+    });
+    const { req, res, status, json } = makeReqRes();
+
+    await authorizeServerOAuth(req, res);
+
+    expect(status).toHaveBeenCalledWith(409);
+    expect(json).toHaveBeenCalledWith(expect.objectContaining({ success: false }));
+  });
+
+  it('answers 502 when no fresh authorization URL appears', async () => {
+    mockGetOrStartSharedOAuthAuthorization.mockResolvedValue({
+      status: 'unavailable',
+      serverStatus: 'disconnected',
+    });
+    const { req, res, status } = makeReqRes();
+
+    await authorizeServerOAuth(req, res);
+
+    expect(status).toHaveBeenCalledWith(502);
+  });
+});
+
 // Issue #1036 Phase 1: shared users may read a safe configuration view of
 // public/group servers, but secret-bearing fields must never appear in any
 // serialized response. Owner/admin keep the full view; unrelated users and
@@ -2896,7 +4469,7 @@ describe('serverController - getServerConfig shared use / private config (#1036)
     expect(status).toHaveBeenCalledWith(403);
   });
 
-  it('keeps the full configuration available to the owner', async () => {
+  it('shows saved key names to the owner without returning hidden values', async () => {
     mockServerDao.findById.mockResolvedValue({
       ...secretServer,
       visibility: 'public',
@@ -2907,8 +4480,9 @@ describe('serverController - getServerConfig shared use / private config (#1036)
     const data = json.mock.calls[0][0].data;
     expect(data.config).toEqual(
       expect.objectContaining({
-        headers: { Authorization: 'Bearer mcphub-phase1-secret' },
-        env: { UPSTREAM_API_KEY: 'mcphub-phase1-api-key' },
+        headers: {},
+        env: {},
+        hiddenValues: { headers: ['Authorization'], env: ['UPSTREAM_API_KEY'] },
         oauth: expect.objectContaining({ clientSecret: 'mcphub-phase1-client-secret' }),
       }),
     );
@@ -2929,6 +4503,97 @@ describe('serverController - getServerConfig shared use / private config (#1036)
 describe('serverController - updateServer write-path stays owner/admin-only (#1036)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it('retains, replaces and deletes saved values while updating visibility by key', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'org-search', type: 'streamable-http', url: 'https://mcp.example.com/mcp',
+      owner: 'bob', visibility: 'private',
+      headers: { Authorization: 'saved-credential', Accept: 'old-value', 'X-Remove': 'old-value', 'X-New': 'another-edit' },
+    });
+    mockAddOrUpdateServer.mockResolvedValue({ success: true });
+    const req = {
+      params: { name: 'org-search' },
+      user: { username: 'bob', isAdmin: false },
+      body: { config: {
+        type: 'streamable-http', url: 'https://mcp.example.com/mcp',
+        headers: { Accept: '' },
+        retainValues: { headers: ['Authorization'] },
+        removeValues: { headers: ['X-Remove'] },
+        visibleValues: { headers: ['Accept'] },
+      } },
+    } as unknown as Request;
+    const res = { json: jest.fn(), status: jest.fn().mockReturnThis() } as unknown as Response;
+    await updateServer(req, res);
+    expect(mockAddOrUpdateServer).toHaveBeenCalledWith('org-search', expect.objectContaining({
+      headers: { Authorization: 'saved-credential', Accept: '', 'X-New': 'another-edit' },
+      visibleValues: { headers: ['Accept'] },
+    }), true);
+    expect(mockAddOrUpdateServer.mock.calls[0][1]).not.toHaveProperty('retainValues');
+  });
+
+  it('keeps hidden values when a config read is echoed to change server visibility', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'org-search',
+      type: 'streamable-http',
+      url: 'https://mcp.example.com/mcp',
+      owner: 'bob',
+      visibility: 'private',
+      headers: { Authorization: 'saved-value' },
+    });
+    const req = {
+      params: { name: 'org-search' },
+      user: { username: 'bob', isAdmin: false },
+      body: {
+        config: {
+          type: 'streamable-http',
+          url: 'https://mcp.example.com/mcp',
+          visibility: 'public',
+          headers: {},
+          hiddenValues: { headers: ['Authorization'] },
+        },
+      },
+    } as unknown as Request;
+    const res = { json: jest.fn(), status: jest.fn().mockReturnThis() } as unknown as Response;
+    mockServerDao.update = jest.fn().mockResolvedValue(true);
+    await updateServer(req, res);
+
+    expect(mockServerDao.update).toHaveBeenCalledWith(
+      'org-search',
+      expect.objectContaining({ visibility: 'public', headers: { Authorization: 'saved-value' } }),
+    );
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale edit metadata after a saved value has been hidden', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'org-search',
+      type: 'streamable-http',
+      url: 'https://mcp.example.com/mcp',
+      owner: 'bob',
+      headers: { Accept: 'application/json' },
+      visibleValues: {},
+    });
+    const req = {
+      params: { name: 'org-search' },
+      user: { username: 'bob', isAdmin: false },
+      body: {
+        config: {
+          type: 'streamable-http',
+          url: 'https://mcp.example.com/mcp',
+          retainValues: { headers: ['Accept'] },
+          visibleValues: { headers: ['Accept'] },
+          expectedVisibleValues: { headers: ['Accept'] },
+        },
+      },
+    } as unknown as Request;
+    const status = jest.fn().mockReturnThis();
+    const res = { json: jest.fn(), status } as unknown as Response;
+    await updateServer(req, res);
+
+    expect(status).toHaveBeenCalledWith(400);
+    expect(mockServerDao.update).not.toHaveBeenCalled();
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
   });
 
   it('rejects a shared user from writing a public server so secrets cannot be overwritten', async () => {
@@ -3168,4 +4833,199 @@ describe('admin-controlled HTTP OAuth token endpoints (#1292)', () => {
       expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('batchToggleTools', () => {
+  const live = {
+    tools: [{ name: 'svc::get_a' }, { name: 'svc::delete_a' }],
+    config: { tools: {} },
+  };
+  const request = (body: unknown, user = { username: 'admin', isAdmin: true }) =>
+    ({ params: { serverName: 'svc' }, body, user }) as unknown as Request;
+  const response = () =>
+    ({ status: jest.fn().mockReturnThis(), json: jest.fn() }) as unknown as Response;
+  beforeEach(() => {
+    jest.clearAllMocks();
+    live.config = { tools: {} };
+    live.tools = [{ name: 'svc::get_a' }, { name: 'svc::delete_a' }];
+    mockGetServerByName.mockReturnValue(live);
+    mockServerDao.findById.mockResolvedValue({
+      name: 'svc',
+      owner: 'admin',
+      tools: {
+        delete_a: { enabled: true, description: 'Keep', hiddenParams: ['secret'] },
+      },
+    });
+    mockServerDao.updateTools.mockResolvedValue(true);
+  });
+  it('matches bare globs and exact runtime names, deduplicates, preserves overrides, updates live state', async () => {
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['delete_*', 'svc::delete_a'] }), res);
+    expect(mockServerDao.updateTools).toHaveBeenCalledTimes(1);
+    expect(mockServerDao.updateTools).toHaveBeenCalledWith('svc', {
+      delete_a: { enabled: false, description: 'Keep', hiddenParams: ['secret'] },
+    });
+    expect(live.config.tools).toEqual({
+      delete_a: { enabled: false, description: 'Keep', hiddenParams: ['secret'] },
+    });
+    expect(mockBroadcastToolListChanged).toHaveBeenCalledTimes(1);
+    expect(mockNotifyToolChanged).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: true,
+        data: { matchedTools: ['svc::delete_a'], enabled: false },
+      }),
+    );
+  });
+  it.each([
+    {},
+    { enabled: false, tools: [] },
+    { enabled: 'false', tools: ['*'] },
+    { enabled: true, tools: [1] },
+    { enabled: true, tools: [''] },
+  ])('rejects invalid input %j without writing', async (body) => {
+    const res = response();
+    await batchToggleTools(request(body), res);
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(mockServerDao.updateTools).not.toHaveBeenCalled();
+  });
+  it.each(['get_a', 'svc::get_?', 'get_*'])(
+    'matches selector %s using the configured separator',
+    async (pattern) => {
+      const res = response();
+      await batchToggleTools(request({ enabled: true, tools: [pattern] }), res);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: { matchedTools: ['svc::get_a'], enabled: true },
+        }),
+      );
+    },
+  );
+  it('resolves an exact runtime name before a colliding bare name', async () => {
+    live.tools.push({ name: 'svc::svc::get_a' });
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['svc::get_a'] }), res);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { matchedTools: ['svc::get_a'], enabled: false },
+      }),
+    );
+    expect(mockServerDao.updateTools).toHaveBeenCalledWith(
+      'svc',
+      expect.objectContaining({
+        'svc::get_a': { enabled: false },
+      }),
+    );
+  });
+  it('returns 404 for an unknown server without writing', async () => {
+    mockServerDao.findById.mockResolvedValue(undefined);
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['*'] }), res);
+    expect(res.status).toHaveBeenCalledWith(404);
+    expect(mockServerDao.updateTools).not.toHaveBeenCalled();
+  });
+  it.each([
+    { oauth: { identityMode: 'personal' } },
+    { credentialTemplate: [{ target: 'env', name: 'PERSONAL_KEY' }] },
+  ])('uses the requesting principal inventory for %j', async (personalConfig) => {
+    mockServerDao.findById.mockResolvedValue({ name: 'svc', owner: 'admin', ...personalConfig });
+    live.tools = [];
+    mockGetServerToolsForPrincipal.mockResolvedValue([{ name: 'svc::owner_tool' }]);
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['*'] }), res);
+    expect(mockGetServerToolsForPrincipal).toHaveBeenCalledWith('svc', {
+      username: 'admin',
+      isAdmin: true,
+    });
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: true,
+        data: { matchedTools: ['svc::owner_tool'], enabled: false },
+      }),
+    );
+    expect(mockServerDao.updateTools).toHaveBeenCalledWith('svc', {
+      'svc::owner_tool': { enabled: false },
+    });
+  });
+  it('does not fall back to the global inventory when personal authentication fails', async () => {
+    mockServerDao.findById.mockResolvedValue({
+      name: 'svc',
+      owner: 'admin',
+      oauth: { identityMode: 'personal' },
+    });
+    mockGetServerToolsForPrincipal.mockRejectedValue(new Error('private upstream failure'));
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['*'] }), res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(mockServerDao.updateTools).not.toHaveBeenCalled();
+    expect(JSON.stringify(jest.mocked(res.json).mock.calls)).not.toContain(
+      'private upstream failure',
+    );
+  });
+  it('returns a successful no-op for unmatched patterns', async () => {
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['missing*'] }), res);
+    expect(res.json).toHaveBeenCalledWith(
+      expect.objectContaining({ success: true, data: { matchedTools: [], enabled: false } }),
+    );
+    expect(mockServerDao.updateTools).not.toHaveBeenCalled();
+    expect(mockNotifyToolChanged).not.toHaveBeenCalled();
+  });
+  it('does not mutate live config or notify on persistence failure', async () => {
+    mockServerDao.updateTools.mockResolvedValue(false);
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['*'] }), res);
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(live.config.tools).toEqual({});
+    expect(mockNotifyToolChanged).not.toHaveBeenCalled();
+  });
+  it('requires configuration access', async () => {
+    const res = response();
+    await batchToggleTools(
+      request({ enabled: false, tools: ['*'] }, { username: 'other', isAdmin: false }),
+      res,
+    );
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(mockServerDao.updateTools).not.toHaveBeenCalled();
+  });
+  it('rejects a server without a discovered tool inventory', async () => {
+    mockGetServerByName.mockReturnValue(undefined);
+    const res = response();
+    await batchToggleTools(request({ enabled: false, tools: ['*'] }), res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(mockServerDao.updateTools).not.toHaveBeenCalled();
+  });
+});
+
+describe('admin-controlled authorization relay', () => {
+  const config = {
+    type: 'streamable-http', url: 'http://broker.internal/mcp',
+    oauth: {
+      identityMode: 'personal',
+      authorizationServerMetadata: {
+        issuer: 'http://broker.internal', authorization_endpoint: 'http://broker.internal/authorize',
+        token_endpoint: 'http://broker.internal/token', response_types_supported: ['code'],
+      },
+      authorizationRelay: { allowedRedirectOrigins: ['https://login.example.com'] },
+    },
+  };
+  it.each([createServer, updateServer, batchCreateServers])('rejects non-admin relay writes through %p', async (handler) => {
+    jest.clearAllMocks();
+    mockServerDao.findById.mockResolvedValue({ name: 'broker', owner: 'alice', ...config });
+    const status = jest.fn().mockReturnThis();
+    const json = jest.fn();
+    await handler({ params: { name: 'broker' }, body: { name: 'broker', config, servers: [{ name: 'broker', config }] }, user: { username: 'alice', isAdmin: false } } as unknown as Request, { status, json } as unknown as Response);
+    expect(mockAddServer).not.toHaveBeenCalled();
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
+    if (handler === batchCreateServers) expect(json).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ failureCount: 1 }) }));
+    else expect(status).toHaveBeenCalledWith(403);
+  });
+  it('prevents a non-admin owner from removing relay and changing its target', async () => {
+    jest.clearAllMocks();
+    mockServerDao.findById.mockResolvedValue({ name: 'broker', owner: 'alice', ...config });
+    const status = jest.fn().mockReturnThis();
+    await updateServer({ params: { name: 'broker' }, body: { config: { type: 'streamable-http', url: 'https://another.example/mcp' } }, user: { username: 'alice', isAdmin: false } } as unknown as Request, { status, json: jest.fn() } as unknown as Response);
+    expect(status).toHaveBeenCalledWith(403);
+    expect(mockAddOrUpdateServer).not.toHaveBeenCalled();
+  });
 });

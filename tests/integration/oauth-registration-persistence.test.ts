@@ -10,7 +10,9 @@ jest.mock('openid-client', () => ({
 
 jest.mock('../../src/dao/index.js', () => ({
   getServerDao: () => ({ findById: mockFindById, update: mockUpdate }),
-  getSystemConfigDao: () => ({ get: async () => ({}) }),
+  getSystemConfigDao: () => ({
+    get: async () => ({ install: { baseUrl: 'http://internal.example.com' } }),
+  }),
   getUserDao: () => ({ findByUsername: async () => undefined }),
 }));
 
@@ -35,8 +37,10 @@ describe('OAuth registration persistence', () => {
     mockFindById.mockImplementation(async () => ({ name: serverName, ...makeConfig() }));
     mockUpdate.mockImplementation(async (_name, updates) => ({ name: serverName, ...updates }));
     mockDynamicClientRegistration.mockImplementation(async () => ({
-      client_id: `client-${mockDynamicClientRegistration.mock.calls.length}`,
-      client_secret: 'secret',
+      clientMetadata: () => ({
+        client_id: `client-${mockDynamicClientRegistration.mock.calls.length}`,
+        client_secret: 'secret',
+      }),
       serverMetadata: () => ({ token_endpoint: 'https://issuer.example.com/token' }),
     }));
   });
@@ -44,6 +48,110 @@ describe('OAuth registration persistence', () => {
   afterEach(() => {
     removeRegisteredClient(serverName);
     jest.restoreAllMocks();
+  });
+
+  it.each([0, Math.floor(Date.now() / 1000) + 3600, undefined])(
+    'persists client metadata and honors secret expiry %s',
+    async (expiresAt) => {
+      mockDynamicClientRegistration.mockResolvedValueOnce({
+        clientMetadata: () => ({
+          client_id: 'metadata-client',
+          client_secret: 'metadata-secret',
+          client_secret_expires_at: expiresAt,
+        }),
+        serverMetadata: () => ({}),
+      });
+      const config = makeConfig();
+      const registered = await registerClient(serverName, config);
+      expect(registered.clientId).toBe('metadata-client');
+      expect(registered.clientSecret).toBe('metadata-secret');
+      expect(registered.expiresAt).toBe(expiresAt ? expiresAt * 1000 : undefined);
+      expect(config.oauth).toEqual(
+        expect.objectContaining({
+          clientId: 'metadata-client',
+          clientSecret: 'metadata-secret',
+        }),
+      );
+      expect(getRegisteredClient(serverName)).toBe(registered);
+      expect(await registerClient(serverName, config)).toBe(registered);
+    },
+  );
+
+  it('supports public clients without a secret', async () => {
+    mockDynamicClientRegistration.mockResolvedValueOnce({
+      clientMetadata: () => ({ client_id: 'public-client' }),
+      serverMetadata: () => ({}),
+    });
+    const config = makeConfig();
+    const registered = await registerClient(serverName, config);
+    expect(registered.clientId).toBe('public-client');
+    expect(registered.clientSecret).toBeUndefined();
+    expect(config.oauth?.clientId).toBe('public-client');
+  });
+
+  it('rejects missing client IDs before persistence and allows retry', async () => {
+    mockDynamicClientRegistration.mockResolvedValueOnce({
+      clientMetadata: () => ({}),
+      serverMetadata: () => ({}),
+    });
+    const config = makeConfig();
+    await expect(registerClient(serverName, config)).rejects.toThrow('returned no client_id');
+    expect(mockUpdate).not.toHaveBeenCalled();
+    expect(getRegisteredClient(serverName)).toBeUndefined();
+    expect(config.oauth?.clientId).toBeUndefined();
+    expect((await registerClient(serverName, config)).clientId).toBe('client-2');
+  });
+
+  it.each([false, true])(
+    'registers explicit HTTPS callbacks with metadata=%s',
+    async (withMetadata) => {
+      const config = makeConfig();
+      config.oauth!.redirectUri = 'https://public.example.com/oauth/callback?server=test';
+      if (withMetadata) {
+        config.oauth!.dynamicRegistration!.metadata = {
+          redirect_uris: ['https://backup.example.com/oauth/callback'],
+        };
+      }
+      const expectedUris = [
+        'https://public.example.com/oauth/callback',
+        ...(withMetadata ? ['https://backup.example.com/oauth/callback'] : []),
+      ];
+      mockDynamicClientRegistration.mockImplementationOnce(async (_issuer, metadata) => {
+        expect(metadata.redirect_uris).toEqual(expectedUris);
+        return {
+          clientMetadata: () => ({ client_id: 'https-client' }),
+          serverMetadata: () => ({}),
+        };
+      });
+
+      const registered = await registerClient(serverName, config);
+
+      expect(registered.clientId).toBe('https-client');
+      expect(mockUpdate).toHaveBeenCalledWith(
+        serverName,
+        { oauth: expect.objectContaining({ clientId: 'https-client' }) },
+        { runtimeOAuth: true },
+      );
+    },
+  );
+
+  it('registers a callback with other query values exactly as written', async () => {
+    const config = makeConfig();
+    config.oauth!.redirectUri =
+      'https://public.example.com/oauth/callback?next=/home&scope=a:b&server=test';
+    let advertised: string[] | undefined;
+    mockDynamicClientRegistration.mockImplementationOnce(async (_issuer, metadata) => {
+      advertised = metadata.redirect_uris;
+      return {
+        clientMetadata: () => ({ client_id: 'query-client' }),
+        serverMetadata: () => ({}),
+      };
+    });
+
+    const registered = await registerClient(serverName, config);
+
+    expect(registered.clientId).toBe('query-client');
+    expect(advertised).toEqual(['https://public.example.com/oauth/callback?next=/home&scope=a:b']);
   });
 
   it.each(['missing record', 'write rejection', 'empty update result'])(

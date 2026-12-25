@@ -17,6 +17,15 @@ const createMockClient = () => ({
 });
 
 const mockClient = createMockClient();
+const mockOpenApiClient = {
+  initialize: jest.fn().mockResolvedValue(undefined),
+  getTools: jest.fn(),
+  callTool: jest.fn(),
+};
+
+jest.mock('../../src/clients/openapi.js', () => ({
+  OpenAPIClient: jest.fn().mockImplementation(() => mockOpenApiClient),
+}));
 
 // Most tests only ever deal with one upstream server, so every constructed
 // Client shares the single `mockClient` above by default. A handful of new
@@ -119,6 +128,7 @@ jest.mock('../../src/services/proxy.js', () => ({
   getProxyConfigFromEnv: jest.fn(() => undefined),
 }));
 
+const mockSystemConfig = jest.fn(async () => ({} as import('../../src/types/index.js').SystemConfig));
 const mockFindAll = jest.fn();
 const mockFindById = jest.fn();
 const mockUserFindByUsername = jest.fn(async () => ({
@@ -148,7 +158,7 @@ jest.mock('../../src/dao/index.js', () => ({
     findById: jest.fn(async () => null),
   })),
   getSystemConfigDao: jest.fn(() => ({
-    get: jest.fn(async () => ({})),
+    get: mockSystemConfig,
   })),
   getBuiltinPromptDao: jest.fn(() => ({
     findEnabled: mockBuiltinPrompts,
@@ -163,6 +173,9 @@ jest.mock('../../src/config/index.js', () => ({
   expandEnvVars: jest.fn((value: string) => value),
   replaceEnvVars: jest.fn((value: any) => value),
   getNameSeparator: jest.fn(() => '::'),
+  getSettingsPath: jest.fn(() => `${process.env.TEMP || process.env.TMPDIR || '/tmp'}/mcphub-test-${process.pid}.json`),
+  mcpHubName: 'test-hub',
+  mcpHubVersion: '1.0.0',
   default: {
     mcpHubName: 'test-hub',
     mcpHubVersion: '1.0.0',
@@ -183,6 +196,7 @@ import {
   initUpstreamServers,
 } from '../../src/services/mcpService.js';
 import { MCP_APPS_CAPABILITIES } from '../../src/utils/mcpApps.js';
+import { MCPHUB_INSTANCE_CAPABILITIES } from '../../src/utils/mcpHubIdentity.js';
 import { RequestContextService } from '../../src/services/requestContextService.js';
 
 const appsTools = [
@@ -231,6 +245,7 @@ const markSessionAsAppsCapable = async (sessionId: string, group: string) => {
 describe('mcpService MCP Apps transparent proxy', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockSystemConfig.mockResolvedValue({});
     cleanupAllServers();
     mockClientsByServer.clear();
     mockFindAll.mockResolvedValue([makeServerConfig('apps-server')]);
@@ -259,10 +274,70 @@ describe('mcpService MCP Apps transparent proxy', () => {
       content: [{ type: 'text', text: 'ok' }],
       isError: false,
     });
+    mockOpenApiClient.getTools.mockReturnValue([
+      {
+        name: 'search-memories',
+        description: 'Search memories',
+        inputSchema: { type: 'object' },
+      },
+    ]);
+    mockOpenApiClient.callTool.mockResolvedValue({ memories: ['work style'] });
   });
 
   afterEach(() => {
     cleanupAllServers();
+  });
+
+  it.each([undefined, false, true].flatMap((enabled) =>
+    ['users.list', 'mcphub.file_query'].map((name) => ({ enabled, name })),
+  ))('round-trips $name with compatibility=$enabled', async ({ enabled, name }) => {
+    mockSystemConfig.mockResolvedValue({ normalizeToolNames: enabled });
+    mockClient.listTools.mockResolvedValue({ tools: [{ name, inputSchema: { type: 'object' } }] });
+    await initUpstreamServers();
+    await flushPromises();
+    const extra = { sessionId: 'ordinary-session' };
+    const { tools } = await handleListToolsRequest({}, extra);
+    expect(tools).toHaveLength(1);
+    expect(tools[0].name === name).toBe(enabled !== true);
+    if (enabled) expect(tools[0].name).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+    const result = await handleCallToolRequest({ params: { name: tools[0].name, arguments: {} } }, extra);
+    expect(result.isError).not.toBe(true);
+    expect(mockClient.callTool).toHaveBeenCalledWith(expect.objectContaining({ name }), expect.anything());
+    expect(getServerByName('apps-server')?.tools[0].name).toBe(`apps-server::${name}`);
+  });
+
+  it('maps OpenAPI aliases back to operation names and rechecks disabled tools', async () => {
+    mockSystemConfig.mockResolvedValue({ normalizeToolNames: true });
+    const config = { ...makeServerConfig('apps-server'), type: 'openapi' as const, openapi: { url: 'https://example.com/spec.json' } };
+    mockFindAll.mockResolvedValue([config]);
+    mockFindById.mockResolvedValue(config);
+    mockOpenApiClient.getTools.mockReturnValue([{ name: 'users.list', inputSchema: { type: 'object' } }]);
+    await initUpstreamServers();
+    await flushPromises();
+    const extra = { sessionId: 'ordinary-session' };
+    const { tools } = await handleListToolsRequest({}, extra);
+    expect(tools).toHaveLength(1);
+    expect(tools[0].name).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+    await handleCallToolRequest({ params: { name: tools[0].name, arguments: {} } }, extra);
+    expect(mockOpenApiClient.callTool.mock.calls[0][0]).toBe('users.list');
+    mockOpenApiClient.callTool.mockClear();
+    getServerByName('apps-server')!.config!.tools = { 'users.list': { enabled: false } };
+    const result = await handleCallToolRequest({ params: { name: tools[0].name, arguments: {} } }, extra);
+    expect(result.isError).toBe(true);
+    expect(mockOpenApiClient.callTool).not.toHaveBeenCalled();
+  });
+
+  it('does not route a previously listed alias after a policy denies its original name', async () => {
+    mockSystemConfig.mockResolvedValue({ normalizeToolNames: true });
+    mockClient.listTools.mockResolvedValue({ tools: [{ name: 'users.list', inputSchema: { type: 'object' } }] });
+    await initUpstreamServers();
+    await flushPromises();
+    const extra = { sessionId: 'ordinary-session' };
+    const { tools } = await handleListToolsRequest({}, extra);
+    mockSystemConfig.mockResolvedValue({ normalizeToolNames: true, toolPolicies: [{ id: 'deny', effect: 'deny', tool: 'users.list' }] });
+    const result = await handleCallToolRequest({ params: { name: tools[0].name, arguments: {} } }, extra);
+    expect(result.isError).toBe(true);
+    expect(mockClient.callTool).not.toHaveBeenCalled();
   });
 
   it('preserves positive discovery expiry on modern lists and leaves legacy shapes unchanged', async () => {
@@ -562,7 +637,7 @@ describe('mcpService MCP Apps transparent proxy', () => {
 
     expect(result.tools).toEqual([
       expect.objectContaining({
-        name: 'apps-server::open-dashboard',
+        name: 'open-dashboard',
         title: 'Open dashboard',
         outputSchema: { type: 'object' },
         annotations: { readOnlyHint: true },
@@ -588,8 +663,130 @@ describe('mcpService MCP Apps transparent proxy', () => {
     expect(enabled.tools.map((tool) => tool.name)).toEqual(['open-dashboard', 'poll-dashboard']);
 
     const disabled = await run({});
-    expect(disabled.tools.map((tool) => tool.name)).toEqual(['apps-server::open-dashboard']);
+    expect(disabled.tools.map((tool) => tool.name)).toEqual(['open-dashboard']);
   });
+
+  it.each([undefined, MCP_APPS_CAPABILITIES])(
+    'keeps direct names across idle transitions with capabilities %j',
+    async (clientCapabilities) => {
+      await initUpstreamServers();
+      await flushPromises();
+      const upstream = getServerByName('apps-server')!;
+      upstream.config!.startOnDemand = true;
+      const list = () =>
+        RequestContextService.getInstance().runWithCustomRequestContext(
+          { headers: {}, stateless: true, group: 'apps-server', clientCapabilities },
+          () => handleListToolsRequest({}, { group: 'apps-server' }),
+        );
+      const before = await list();
+      upstream.status = 'disconnected';
+      upstream.client = undefined;
+      const after = await list();
+      expect(after.tools.map((tool) => tool.name)).toEqual(before.tools.map((tool) => tool.name));
+      expect(after.tools[0].name).toBe('open-dashboard');
+    },
+  );
+
+  it.each(['single-group', undefined])(
+    'qualifies names on a single-member route %s',
+    async (group) => {
+      await initUpstreamServers();
+      await flushPromises();
+      mockGroupFindByName.mockImplementation(async (name: string) =>
+        name === 'single-group' ? { servers: ['apps-server'] } : null,
+      );
+      const result = await RequestContextService.getInstance().runWithCustomRequestContext(
+        { headers: {}, stateless: true, group, clientCapabilities: MCP_APPS_CAPABILITIES },
+        () => handleListToolsRequest({}, { group }),
+      );
+      expect(result.tools[0].name).toBe('apps-server::open-dashboard');
+    },
+  );
+
+  it.each(['direct', 'wrapped'])('preserves upstream-owned prefixes on %s calls', async (mode) => {
+    mockClient.listTools.mockResolvedValue({
+      tools: [{ ...appsTools[0], name: 'apps-server::check' }],
+    });
+    await initUpstreamServers();
+    await flushPromises();
+    await getMcpServer('ordinary-session', 'apps-server');
+    for (const name of ['apps-server::check', 'apps-server::apps-server::check']) {
+      const params =
+        mode === 'direct'
+          ? { name, arguments: {} }
+          : { name: 'call_tool', arguments: { toolName: name, arguments: {} } };
+      const result = await handleCallToolRequest({ params }, { sessionId: 'ordinary-session' });
+      expect(result.isError).toBe(false);
+      expect(mockClient.callTool).toHaveBeenLastCalledWith(
+        { name: 'apps-server::check', arguments: {} },
+        expect.anything(),
+      );
+    }
+  });
+
+  it.each(['direct', 'wrapped'])(
+    'prefers listed raw names over cached aliases (%s)',
+    async (mode) => {
+      mockClient.listTools.mockResolvedValue({
+        tools: ['check', 'apps-server::check'].map((name) => ({ ...appsTools[0], name })),
+      });
+      await initUpstreamServers();
+      await flushPromises();
+      await getMcpServer('ordinary-session', 'apps-server');
+      const listed = await handleListToolsRequest({}, { sessionId: 'ordinary-session' });
+      expect(listed.tools.map((tool) => tool.name)).toEqual(['check', 'apps-server::check']);
+      for (const name of ['check', 'apps-server::check', 'apps-server::apps-server::check']) {
+        const params =
+          mode === 'direct'
+            ? { name, arguments: {} }
+            : { name: 'call_tool', arguments: { toolName: name, arguments: {} } };
+        const result = await handleCallToolRequest({ params }, { sessionId: 'ordinary-session' });
+        expect(result.isError).toBe(false);
+        expect(mockClient.callTool).toHaveBeenLastCalledWith(
+          { name: name === 'check' ? 'check' : 'apps-server::check', arguments: {} },
+          expect.anything(),
+        );
+      }
+    },
+  );
+
+  it.each(['call_tool', 'search_tools', 'describe_tool'])(
+    'forwards a listed direct upstream %s',
+    async (name) => {
+      mockClient.listTools.mockResolvedValue({ tools: [{ ...appsTools[0], name }] });
+      await initUpstreamServers();
+      await flushPromises();
+      await getMcpServer('ordinary-session', 'apps-server');
+      const listed = await handleListToolsRequest({}, { sessionId: 'ordinary-session' });
+      expect(listed.tools[0].name).toBe(name);
+      const result = await handleCallToolRequest(
+        { params: { name, arguments: { upstream: true } } },
+        { sessionId: 'ordinary-session' },
+      );
+      expect(result.isError).toBe(false);
+      expect(mockClient.callTool).toHaveBeenLastCalledWith(
+        { name, arguments: { upstream: true } },
+        expect.anything(),
+      );
+    },
+  );
+
+  it.each(['call_tool', 'search_tools', 'describe_tool'])(
+    'does not intercept a disabled upstream %s',
+    async (name) => {
+      mockClient.listTools.mockResolvedValue({ tools: [{ ...appsTools[0], name }] });
+      await initUpstreamServers();
+      await flushPromises();
+      await getMcpServer('ordinary-session', 'apps-server');
+      getServerByName('apps-server')!.config!.tools = { [name]: { enabled: false } };
+      const result = await handleCallToolRequest(
+        { params: { name, arguments: {} } },
+        { sessionId: 'ordinary-session' },
+      );
+      expect(result.isError).toBe(true);
+      expect(mockClient.callTool).not.toHaveBeenCalled();
+    },
+  );
 
   it('passes complete Apps metadata and raw tool names on an eligible single-upstream route', async () => {
     await initUpstreamServers();
@@ -635,22 +832,26 @@ describe('mcpService MCP Apps transparent proxy', () => {
     },
   );
 
-  it('keeps group tool filtering when accepting raw names', async () => {
-    mockGroupFindByName.mockImplementation(async (name: string) =>
-      name === 'apps-server' ? { servers: [{ name: 'apps-server', tools: [] }] } : null,
-    );
-    await initUpstreamServers();
-    await flushPromises();
-    await getMcpServer('ordinary-session', 'apps-server');
-    for (const params of [
-      { name: 'open-dashboard', arguments: {} },
-      { name: 'call_tool', arguments: { toolName: 'open-dashboard', arguments: {} } },
-    ]) {
-      const result = await handleCallToolRequest({ params }, { sessionId: 'ordinary-session' });
-      expect(result.isError).toBe(true);
-    }
-    expect(mockClient.callTool).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    'keeps group tool filtering when accepting raw names (Apps=%s)',
+    async (apps) => {
+      mockGroupFindByName.mockImplementation(async (name: string) =>
+        name === 'apps-server' ? { servers: [{ name: 'apps-server', tools: [] }] } : null,
+      );
+      await initUpstreamServers();
+      await flushPromises();
+      await getMcpServer('ordinary-session', 'apps-server');
+      if (apps) await markSessionAsAppsCapable('ordinary-session', 'apps-server');
+      for (const params of [
+        { name: 'open-dashboard', arguments: {} },
+        { name: 'call_tool', arguments: { toolName: 'open-dashboard', arguments: {} } },
+      ]) {
+        const result = await handleCallToolRequest({ params }, { sessionId: 'ordinary-session' });
+        expect(result.isError).toBe(true);
+      }
+      expect(mockClient.callTool).not.toHaveBeenCalled();
+    },
+  );
 
   it('allows raw app-only calls only on an eligible Apps route', async () => {
     await initUpstreamServers();
@@ -713,6 +914,66 @@ describe('mcpService MCP Apps transparent proxy', () => {
     expect(result.contents[0]._meta).toEqual({ trace: 'keep-me' });
   });
 
+  it.each([false, true])('does not probe disabled ui resources (listed: %s)', async (listed) => {
+    const uri = 'ui://apps/dashboard.html';
+    mockFindById.mockImplementation(async (name: string) => ({
+      ...makeServerConfig(name),
+      resources: { [uri]: { enabled: false } },
+    }));
+    mockClient.listResources.mockResolvedValue({
+      resources: listed ? [{ uri, name: 'Dashboard' }] : [],
+    });
+    await initUpstreamServers();
+    await flushPromises();
+    await markSessionAsAppsCapable('apps-session', 'apps-server');
+    const result = await handleReadResourceRequest(
+      { params: { uri } },
+      { sessionId: 'apps-session' },
+    );
+    expect(result.contents[0].text).toContain('Resource not found');
+    expect(mockClient.readResource).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'does not probe group-excluded ui resources (listed: %s)',
+    async (listed) => {
+      const uri = 'ui://apps/dashboard.html';
+      mockGroupFindByName.mockResolvedValue({
+        name: 'pair',
+        servers: [{ name: 'apps-server', resources: [] }],
+      });
+      mockClient.listResources.mockResolvedValue({
+        resources: listed ? [{ uri, name: 'Dashboard' }] : [],
+      });
+      await initUpstreamServers();
+      await flushPromises();
+      await markSessionAsAppsCapable('aggregate-session', 'pair');
+      const result = await handleReadResourceRequest(
+        { params: { uri } },
+        { sessionId: 'aggregate-session' },
+      );
+      expect(result.contents[0].text).toContain('Resource not found');
+      expect(mockClient.readResource).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reads a dynamic ui resource explicitly selected by a group', async () => {
+    const uri = 'ui://apps/dashboard.html';
+    mockGroupFindByName.mockResolvedValue({
+      name: 'pair',
+      servers: [{ name: 'apps-server', resources: [uri] }],
+    });
+    await initUpstreamServers();
+    await flushPromises();
+    await markSessionAsAppsCapable('aggregate-session', 'pair');
+    const result = await handleReadResourceRequest(
+      { params: { uri } },
+      { sessionId: 'aggregate-session' },
+    );
+    expect(result.contents[0].text).toBe('<html></html>');
+    expect(mockClient.readResource).toHaveBeenCalledWith({ uri });
+  });
+
   it('returns a readable error when an upstream resource response is malformed', async () => {
     mockClient.listResources.mockResolvedValue({
       resources: [{ uri: 'resource://apps/broken', name: 'Broken' }],
@@ -764,22 +1025,41 @@ describe('mcpService MCP Apps transparent proxy', () => {
       },
     );
 
-    it('does not allow raw names when a configured peer is disabled', async () => {
-      setUpPairGroup();
-      mockFindAll.mockResolvedValue([
-        makeServerConfig('apps-server'),
-        { ...makeServerConfig('other-server'), enabled: false },
-      ]);
-      await initUpstreamServers();
-      await flushPromises();
-      await getMcpServer('aggregate-session', 'pair');
-      const result = await handleCallToolRequest(
-        { params: { name: 'open-dashboard', arguments: {} } },
-        { sessionId: 'aggregate-session' },
-      );
-      expect(result.isError).toBe(true);
-      expect(mockClient.callTool).not.toHaveBeenCalled();
-    });
+    it.each([false, true])(
+      'does not allow raw names when a configured peer is disabled (Apps=%s)',
+      async (appsCapable) => {
+        setUpPairGroup();
+        mockFindAll.mockResolvedValue([
+          makeServerConfig('apps-server'),
+          { ...makeServerConfig('other-server'), enabled: false },
+        ]);
+        await initUpstreamServers();
+        await flushPromises();
+        if (appsCapable) {
+          await markSessionAsAppsCapable('aggregate-session', 'pair');
+        } else {
+          await getMcpServer('aggregate-session', 'pair');
+        }
+
+        const list = await handleListToolsRequest({}, { sessionId: 'aggregate-session' });
+        expect(list.tools.map((tool) => tool.name)).toEqual(
+          appsCapable
+            ? ['apps-server::open-dashboard', 'apps-server::poll-dashboard']
+            : ['apps-server::open-dashboard'],
+        );
+        for (const params of [
+          { name: 'open-dashboard', arguments: {} },
+          { name: 'call_tool', arguments: { toolName: 'open-dashboard', arguments: {} } },
+        ]) {
+          const result = await handleCallToolRequest(
+            { params },
+            { sessionId: 'aggregate-session' },
+          );
+          expect(result.isError).toBe(true);
+        }
+        expect(mockClient.callTool).not.toHaveBeenCalled();
+      },
+    );
 
     it('keeps qualified tool names and full Apps metadata on a multi-server Apps route', async () => {
       setUpPairGroup();
@@ -907,6 +1187,222 @@ describe('mcpService MCP Apps transparent proxy', () => {
     });
   });
 
+  describe('mixed MCP and OpenAPI Apps routes', () => {
+    const routes = [
+      { name: 'root', group: undefined },
+      { name: 'group', group: 'mixed' },
+    ];
+
+    const setUpMixedRoute = async () => {
+      const configs = [
+        makeServerConfig('apps-server'),
+        {
+          name: 'openapi-server',
+          type: 'openapi' as const,
+          enabled: true,
+          openapi: {
+            schema: {
+              openapi: '3.0.3',
+              info: { title: 'Memories', version: '1.0.0' },
+              paths: {},
+            },
+          },
+        },
+      ];
+      mockFindAll.mockResolvedValue(configs);
+      mockFindById.mockImplementation(async (name: string) =>
+        configs.find((config) => config.name === name),
+      );
+      mockGroupFindByName.mockImplementation(async (name: string) =>
+        name === 'mixed' ? { servers: ['apps-server', 'openapi-server'] } : null,
+      );
+      await initUpstreamServers();
+      await flushPromises();
+    };
+
+    const withAppsRoute = <T>(group: string | undefined, action: () => Promise<T>) =>
+      RequestContextService.getInstance().runWithCustomRequestContext(
+        { headers: {}, stateless: true, group, clientCapabilities: MCP_APPS_CAPABILITIES },
+        action,
+      );
+
+    it.each(routes)('keeps qualified tool names on a mixed $name Apps route', async ({ group }) => {
+      await setUpMixedRoute();
+
+      const result = await withAppsRoute(group, () => handleListToolsRequest({}, { group }));
+
+      expect(result.tools.map((tool) => tool.name)).toEqual([
+        'apps-server::open-dashboard',
+        'apps-server::poll-dashboard',
+        'openapi-server::search-memories',
+      ]);
+      expect(result.tools[0]._meta).toEqual(appsTools[0]._meta);
+      expect(getServerByName('openapi-server')?.openApiClient).toBe(mockOpenApiClient);
+      expect(getServerByName('openapi-server')?.client).toBeUndefined();
+    });
+
+    it.each(routes.flatMap((route) => ['direct', 'wrapped'].map((mode) => ({ ...route, mode }))))(
+      'dispatches qualified OpenAPI calls on a mixed $name Apps route ($mode)',
+      async ({ group, mode }) => {
+        await setUpMixedRoute();
+        const args = { query: 'work style' };
+        const params =
+          mode === 'direct'
+            ? { name: 'openapi-server::search-memories', arguments: args }
+            : {
+                name: 'call_tool',
+                arguments: { toolName: 'openapi-server::search-memories', arguments: args },
+              };
+
+        const result = await withAppsRoute(group, () =>
+          handleCallToolRequest({ params }, { group }),
+        );
+
+        expect(result.content).toEqual([
+          { type: 'text', text: JSON.stringify({ memories: ['work style'] }) },
+        ]);
+        expect(result.isError).not.toBe(true);
+        expect(mockOpenApiClient.callTool).toHaveBeenCalledWith(
+          'search-memories',
+          args,
+          undefined,
+          false,
+          undefined,
+        );
+        expect(mockClient.callTool).not.toHaveBeenCalled();
+
+        const mcpParams =
+          mode === 'direct'
+            ? { name: 'apps-server::poll-dashboard', arguments: {} }
+            : {
+                name: 'call_tool',
+                arguments: { toolName: 'apps-server::poll-dashboard', arguments: {} },
+              };
+        const mcpResult = await withAppsRoute(group, () =>
+          handleCallToolRequest({ params: mcpParams }, { group }),
+        );
+        expect(mcpResult.isError).toBe(false);
+        expect(mockClient.callTool).toHaveBeenCalledWith(
+          { name: 'poll-dashboard', arguments: {} },
+          expect.anything(),
+        );
+        expect(mockOpenApiClient.callTool).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(routes.flatMap((route) => ['direct', 'wrapped'].map((mode) => ({ ...route, mode }))))(
+      'rejects raw names on a mixed $name Apps route ($mode)',
+      async ({ group, mode }) => {
+        await setUpMixedRoute();
+        const params =
+          mode === 'direct'
+            ? { name: 'open-dashboard', arguments: {} }
+            : { name: 'call_tool', arguments: { toolName: 'open-dashboard', arguments: {} } };
+
+        const result = await withAppsRoute(group, () =>
+          handleCallToolRequest({ params }, { group }),
+        );
+
+        expect(result.isError).toBe(true);
+        expect(mockClient.callTool).not.toHaveBeenCalled();
+        expect(mockOpenApiClient.callTool).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([false, true])('round-trips normalized group aliases with preserveToolNames=%s', async (preserveToolNames) => {
+      mockSystemConfig.mockResolvedValue({ normalizeToolNames: true });
+      await setUpMixedRoute();
+      mockGroupFindByName.mockImplementation(async (name: string) => name === 'mixed' ? {
+        servers: [{ name: 'apps-server', alias: 'app.tools' }, { name: 'openapi-server', alias: 'api.tools', preserveToolNames }],
+      } : null);
+      const list = await withAppsRoute('mixed', () => handleListToolsRequest({}, { group: 'mixed' }));
+      expect(list.tools).toHaveLength(3);
+      for (const tool of list.tools) expect(tool.name).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+      const result = await withAppsRoute('mixed', () => handleCallToolRequest({ params: { name: list.tools[2].name, arguments: {} } }, { group: 'mixed' }));
+      expect(result.isError).not.toBe(true);
+      expect(mockOpenApiClient.callTool.mock.calls[0][0]).toBe('search-memories');
+      expect(mockClient.callTool).not.toHaveBeenCalled();
+    });
+
+    it.each(['direct', 'wrapped'])(
+      'resolves group aliases on a mixed Apps route (%s)',
+      async (mode) => {
+        await setUpMixedRoute();
+        mockGroupFindByName.mockImplementation(async (name: string) =>
+          name === 'mixed'
+            ? {
+                servers: [
+                  { name: 'apps-server', alias: 'apps' },
+                  { name: 'openapi-server', alias: 'memories' },
+                ],
+              }
+            : null,
+        );
+        const list = await withAppsRoute('mixed', () =>
+          handleListToolsRequest({}, { group: 'mixed' }),
+        );
+        expect(list.tools.map((tool) => tool.name)).toEqual([
+          'apps::open-dashboard',
+          'apps::poll-dashboard',
+          'memories::search-memories',
+        ]);
+        const args = { query: 'work style' };
+        const params =
+          mode === 'direct'
+            ? { name: 'memories::search-memories', arguments: args }
+            : {
+                name: 'call_tool',
+                arguments: { toolName: 'memories::search-memories', arguments: args },
+              };
+        const result = await withAppsRoute('mixed', () =>
+          handleCallToolRequest({ params }, { group: 'mixed' }),
+        );
+        expect(result.isError).not.toBe(true);
+        expect(mockOpenApiClient.callTool).toHaveBeenCalledWith(
+          'search-memories',
+          args,
+          undefined,
+          false,
+          undefined,
+        );
+        expect(mockClient.callTool).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['direct', 'wrapped'])(
+      'does not widen group tool selection on a mixed Apps route (%s)',
+      async (mode) => {
+        await setUpMixedRoute();
+        mockGroupFindByName.mockImplementation(async (name: string) =>
+          name === 'mixed'
+            ? { servers: ['apps-server', { name: 'openapi-server', tools: [] }] }
+            : null,
+        );
+        const list = await withAppsRoute('mixed', () =>
+          handleListToolsRequest({}, { group: 'mixed' }),
+        );
+        expect(list.tools.map((tool) => tool.name)).toEqual([
+          'apps-server::open-dashboard',
+          'apps-server::poll-dashboard',
+        ]);
+        const params =
+          mode === 'direct'
+            ? { name: 'openapi-server::search-memories', arguments: {} }
+            : {
+                name: 'call_tool',
+                arguments: { toolName: 'openapi-server::search-memories', arguments: {} },
+              };
+        const result = await withAppsRoute('mixed', () =>
+          handleCallToolRequest({ params }, { group: 'mixed' }),
+        );
+
+        expect(result.isError).toBe(true);
+        expect(mockClient.callTool).not.toHaveBeenCalled();
+        expect(mockOpenApiClient.callTool).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it('does not read a listed resource through a different single-server route', async () => {
     mockFindAll.mockResolvedValue([
       makeServerConfig('apps-server'),
@@ -945,6 +1441,223 @@ describe('mcpService MCP Apps transparent proxy', () => {
     expect(getServerByName('apps-server')?.tools).toEqual([
       expect.objectContaining({ name: 'apps-server::new-tool' }),
     ]);
+  });
+
+  it.each([
+    [
+      'tools',
+      'listTools',
+      'sendToolListChanged',
+      [{ name: 'new-tool', description: 'New tool', inputSchema: { type: 'object' } }],
+    ],
+    [
+      'prompts',
+      'listPrompts',
+      'sendPromptListChanged',
+      [{ name: 'new-prompt', description: 'New prompt' }],
+    ],
+    [
+      'resources',
+      'listResources',
+      'sendResourceListChanged',
+      [{ uri: 'test://new-resource', name: 'New resource' }],
+    ],
+  ] as const)(
+    'does not rebroadcast unchanged %s lists and broadcasts real changes',
+    async (kind, listMethod, sendMethod, changedList) => {
+      await initUpstreamServers();
+      await flushPromises();
+
+      const [, clientOptions] = (Client as jest.Mock).mock.calls.find(
+        ([info]) => info.name === 'mcp-client-apps-server',
+      )!;
+      const server = await getMcpServer('ordinary-session', 'apps-server');
+      const send = jest.spyOn(server, sendMethod).mockResolvedValue(undefined);
+      const onChanged = (clientOptions.listChanged as any)[kind].onChanged;
+      const currentList = (await (mockClient as any)[listMethod]())[kind];
+
+      onChanged(null, currentList);
+      await flushPromises();
+      expect(send).not.toHaveBeenCalled();
+
+      onChanged(null, changedList);
+      await flushPromises();
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('ignores list changes from a self-connection so prefixed tools cannot accumulate', async () => {
+    const selfClient = createMockClient();
+    selfClient.getServerVersion.mockReturnValue({ name: 'test-hub', version: '1.0.0' });
+    selfClient.getServerCapabilities.mockReturnValue({
+      tools: {},
+      resources: {},
+      prompts: {},
+      ...MCPHUB_INSTANCE_CAPABILITIES,
+    } as any);
+    selfClient.listTools.mockResolvedValue({
+      tools: [{ name: 'only-tool', description: 'Only tool', inputSchema: { type: 'object' } }],
+    });
+    selfClient.listPrompts.mockResolvedValue({ prompts: [] });
+    selfClient.listResources.mockResolvedValue({ resources: [] });
+    selfClient.listResourceTemplates.mockResolvedValue({ resourceTemplates: [] });
+    mockClientsByServer.set('self-loop', selfClient);
+    mockFindAll.mockResolvedValue([makeServerConfig('self-loop')]);
+    await initUpstreamServers();
+    await flushPromises();
+
+    const [, clientOptions] = (Client as jest.Mock).mock.calls.find(
+      ([info]) => info.name === 'mcp-client-self-loop',
+    )!;
+    const server = await getMcpServer('ordinary-session', 'self-loop');
+    const send = jest.spyOn(server, 'sendToolListChanged').mockResolvedValue(undefined);
+    const initialNames = getServerByName('self-loop')!.tools.map((tool) => tool.name);
+    expect(initialNames).toEqual([]);
+
+    // Each round deliberately echoes the already-normalized name a self-connection
+    // would receive from MCPHub itself. Without the guard every pass adds another
+    // `self-loop::` prefix.
+    for (let round = 1; round <= 5; round += 1) {
+      clientOptions.listChanged.tools.onChanged(null, [
+        {
+          name: `${'self-loop::'.repeat(round)}only-tool`,
+          description: 'Only tool',
+          inputSchema: { type: 'object' },
+        },
+      ]);
+    }
+    await flushPromises();
+
+    expect(getServerByName('self-loop')!.tools.map((tool) => tool.name)).toEqual(initialNames);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('accepts list changes from a different MCPHub instance with the same product identity', async () => {
+    const peerClient = createMockClient();
+    peerClient.getServerVersion.mockReturnValue({ name: 'test-hub', version: '1.0.0' });
+    peerClient.getServerCapabilities.mockReturnValue({
+      tools: {},
+      prompts: {},
+      resources: {},
+      experimental: {
+        'io.mcphub/instance': { id: 'peer-hub-instance' },
+      },
+    } as any);
+    peerClient.listTools.mockResolvedValue({
+      tools: [{ name: 'bridge::search', description: 'Search', inputSchema: { type: 'object' } }],
+    });
+    peerClient.listPrompts.mockResolvedValue({ prompts: [] });
+    peerClient.listResources.mockResolvedValue({ resources: [] });
+    peerClient.listResourceTemplates.mockResolvedValue({ resourceTemplates: [] });
+    mockClientsByServer.set('bridge', peerClient);
+    mockFindAll.mockResolvedValue([makeServerConfig('bridge')]);
+    await initUpstreamServers();
+    await flushPromises();
+
+    const [, clientOptions] = (Client as jest.Mock).mock.calls.find(
+      ([info]) => info.name === 'mcp-client-bridge',
+    )!;
+    const server = await getMcpServer('ordinary-session', 'bridge');
+    const send = jest.spyOn(server, 'sendToolListChanged').mockResolvedValue(undefined);
+    expect(getServerByName('bridge')!.tools.map((tool) => tool.name)).toEqual([
+      'bridge::bridge::search',
+    ]);
+
+    clientOptions.listChanged.tools.onChanged(null, [
+      { name: 'bridge::search', description: 'Search', inputSchema: { type: 'object' } },
+      { name: 'bridge::new', description: 'New', inputSchema: { type: 'object' } },
+    ]);
+    await flushPromises();
+
+    expect(getServerByName('bridge')!.tools.map((tool) => tool.name)).toEqual([
+      'bridge::bridge::search',
+      'bridge::bridge::new',
+    ]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses resource and template echoes from a self-connection', async () => {
+    const selfClient = createMockClient();
+    selfClient.getServerCapabilities.mockReturnValue({
+      tools: {},
+      prompts: {},
+      resources: {},
+      ...MCPHUB_INSTANCE_CAPABILITIES,
+    } as any);
+    selfClient.listTools.mockResolvedValue({ tools: [] });
+    selfClient.listPrompts.mockResolvedValue({ prompts: [] });
+    selfClient.listResources.mockResolvedValue({
+      resources: [{ uri: 'test://Report', name: 'Report' }],
+    });
+    selfClient.listResourceTemplates.mockResolvedValue({
+      resourceTemplates: [{ uriTemplate: 'test://{id}', name: 'Template' }],
+    });
+    mockClientsByServer.set('self-loop', selfClient);
+    mockFindAll.mockResolvedValue([makeServerConfig('self-loop')]);
+    await initUpstreamServers();
+    await flushPromises();
+
+    const [, clientOptions] = (Client as jest.Mock).mock.calls.find(
+      ([info]) => info.name === 'mcp-client-self-loop',
+    )!;
+    const server = await getMcpServer('ordinary-session', 'self-loop');
+    const sendResources = jest
+      .spyOn(server, 'sendResourceListChanged')
+      .mockResolvedValue(undefined);
+
+    for (let round = 1; round <= 5; round += 1) {
+      clientOptions.listChanged.resources.onChanged(
+        null,
+        Array.from({ length: round }, () => ({ uri: 'test://Report', name: 'Report' })),
+      );
+    }
+    await flushPromises();
+
+    expect(getServerByName('self-loop')!.resources).toEqual([]);
+    expect(getServerByName('self-loop')!.resourceTemplates).toEqual([]);
+    expect(sendResources).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates repeated resource URIs in one upstream cache', async () => {
+    mockClient.listResources.mockResolvedValue({
+      resources: [
+        { uri: 'test://Report', name: 'Report' },
+        { uri: 'test://Report', name: 'Report copy' },
+      ],
+    });
+    await initUpstreamServers();
+    await flushPromises();
+
+    expect(getServerByName('apps-server')!.resources).toEqual([
+      expect.objectContaining({ uri: 'test://Report', name: 'Report' }),
+    ]);
+  });
+
+  it('does not rebroadcast an unchanged resource list containing duplicate URIs', async () => {
+    const duplicateResources = [
+      { uri: 'test://Report', name: 'Report' },
+      { uri: 'test://Report', name: 'Report copy' },
+    ];
+    mockClient.listResources.mockResolvedValue({ resources: duplicateResources });
+    await initUpstreamServers();
+    await flushPromises();
+
+    const [, clientOptions] = (Client as jest.Mock).mock.calls.find(
+      ([info]) => info.name === 'mcp-client-apps-server',
+    )!;
+    const server = await getMcpServer('ordinary-session', 'apps-server');
+    const send = jest.spyOn(server, 'sendResourceListChanged').mockResolvedValue(undefined);
+
+    // The cache keeps one entry per URI. Replaying the same two-entry upstream
+    // list must normalize through that same deduplicating pipeline; otherwise
+    // one cached row is compared with two raw rows and looks like a change.
+    clientOptions.listChanged.resources.onChanged(null, duplicateResources);
+    await flushPromises();
+
+    expect(getServerByName('apps-server')!.resources).toEqual([
+      expect.objectContaining({ uri: 'test://Report', name: 'Report' }),
+    ]);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('does not report a successful list-change notification after delivery fails', async () => {

@@ -1,3 +1,5 @@
+import { presentServerValues } from '../utils/serverValueVisibility.js';
+import { isHostedModeEnabled } from '../services/hostedMode.js';
 import { Request, Response } from 'express';
 import config from '../config/index.js';
 import { getDataService } from '../services/services.js';
@@ -12,7 +14,9 @@ import {
   getUserConfigDao,
   getUserDao,
   getBearerKeyDao,
+  getBrandingAssetDao,
 } from '../dao/DaoFactory.js';
+import { buildBrandingAssetUrl } from '../utils/brandingImage.js';
 import { getBetterAuthRuntimeConfig } from '../services/betterAuthConfig.js';
 import { logger } from '../utils/logger.js';
 
@@ -37,6 +41,8 @@ export const getRuntimeConfig = (req: Request, res: Response): void => {
   try {
     const runtimeConfig = {
       basePath: config.basePath,
+      isHosted: isHostedModeEnabled(),
+      smartRoutingPath: config.smartRoutingPath,
       version: config.mcpHubVersion,
       name: config.mcpHubName,
     };
@@ -66,6 +72,34 @@ export const getPublicConfig = async (req: Request, res: Response): Promise<void
   try {
     const systemConfig = await getSystemConfigDao().get();
     const skipAuth = systemConfig?.routing?.skipAuth || false;
+    const betterAuth = await getBetterAuthRuntimeConfig(systemConfig);
+    let branding: {
+      logo: { url: string; sha256: string; mimeType: string } | null;
+      favicon: { url: string; sha256: string; mimeType: string } | null;
+    } = { logo: null, favicon: null };
+    try {
+      const assets = await getBrandingAssetDao().listMetadata();
+      branding = {
+        logo: assets.logo
+          ? {
+              url: buildBrandingAssetUrl(config.basePath, 'logo', assets.logo.sha256),
+              sha256: assets.logo.sha256,
+              mimeType: assets.logo.mimeType,
+            }
+          : null,
+        favicon: assets.favicon
+          ? {
+              url: buildBrandingAssetUrl(config.basePath, 'favicon', assets.favicon.sha256),
+              sha256: assets.favicon.sha256,
+              mimeType: assets.favicon.mimeType,
+            }
+          : null,
+      };
+    } catch (brandingError) {
+      logger.warn('Failed to load branding asset metadata for public config', {
+        error: brandingError,
+      });
+    }
     let permissions = {};
     if (skipAuth) {
       const user: IUser = {
@@ -83,9 +117,14 @@ export const getPublicConfig = async (req: Request, res: Response): Promise<void
     res.json({
       success: true,
       data: {
+        dashboardName: systemConfig?.dashboardName || '',
+        branding,
         skipAuth,
+        allowRegistration:
+          systemConfig?.auth?.allowRegistration === true &&
+          !betterAuth.disablePasswordLogin,
         permissions,
-        betterAuth: await getBetterAuthRuntimeConfig(systemConfig),
+        betterAuth,
       },
     });
   } catch (error) {
@@ -155,7 +194,7 @@ export const getMcpSettingsJson = async (req: Request, res: Response): Promise<v
       // Remove the 'name' field from config as it's used as the key
       const { name, ...configWithoutName } = serverConfig;
       // Remove null values from the config
-      const cleanedConfig = removeNullValues(configWithoutName);
+      const cleanedConfig = removeNullValues(presentServerValues(configWithoutName));
       res.json({
         success: true,
         data: {
@@ -188,7 +227,7 @@ export const getMcpSettingsJson = async (req: Request, res: Response): Promise<v
 
       const mcpServers: Record<string, any> = {};
       for (const { name: serverConfigName, ...config } of servers) {
-        mcpServers[serverConfigName] = removeNullValues(config);
+        mcpServers[serverConfigName] = removeNullValues(presentServerValues(config));
       }
 
       const settings = {
@@ -199,7 +238,7 @@ export const getMcpSettingsJson = async (req: Request, res: Response): Promise<v
         userConfigs,
         oauthClients: omitSensitiveFields(oauthClients, ['clientSecret']),
         oauthTokens: omitSensitiveFields(oauthTokens, ['accessToken', 'refreshToken']),
-        bearerKeys: omitSensitiveFields(bearerKeys, ['token']),
+        bearerKeys: omitSensitiveFields(bearerKeys, ['token', 'tokenHash', 'lastUsedAt']),
       };
 
       res.json({

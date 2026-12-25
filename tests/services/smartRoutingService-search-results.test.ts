@@ -5,6 +5,8 @@ const mockGetServerConfigsInGroup = jest.fn();
 const mockGetServersInGroup = jest.fn();
 const mockSearchToolsByVector = jest.fn();
 const mockFindById = jest.fn();
+const mockFindAllServers = jest.fn();
+const mockGetPolicyConfig = jest.fn();
 const mockGetSmartRoutingConfig = jest.fn();
 
 jest.mock('../../src/services/groupService.js', () => ({
@@ -28,7 +30,10 @@ jest.mock('../../src/utils/smartRouting.js', () => ({
 }));
 
 jest.mock('../../src/dao/index.js', () => ({
+  getSystemConfigDao: jest.fn(() => ({ get: mockGetPolicyConfig })),
+  getGroupDao: jest.fn(() => ({ findByName: async () => ({ id: 'team-id' }) })),
   getServerDao: jest.fn(() => ({
+    findAll: mockFindAllServers,
     findById: mockFindById,
   })),
 }));
@@ -75,6 +80,7 @@ const search = async (query = 'read recent messages from a chat group') => {
 describe('smartRoutingService search_tools results', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockGetPolicyConfig.mockResolvedValue({});
     mockGetGroup.mockReturnValue('$smart/team');
     mockGetSmartRoutingConfig.mockResolvedValue({ progressiveDisclosure: false });
     mockGetServersInGroup.mockResolvedValue(['chat', 'code', 'offline']);
@@ -83,6 +89,7 @@ describe('smartRoutingService search_tools results', () => {
       { name: 'code', alias: 'git', tools: 'all' },
       { name: 'offline', tools: 'all' },
     ]);
+    mockFindAllServers.mockResolvedValue([{ name: 'chat', id: 'chat-id', tools: {} }]);
     mockFindById.mockResolvedValue({ tools: {} });
     mockSearchToolsByVector.mockResolvedValue([
       hit('chat::list_messages', 0.62, 0.64321),
@@ -99,6 +106,62 @@ describe('smartRoutingService search_tools results', () => {
       jest.fn(async (_serverName, tools) => tools),
       jest.fn(async (_group, _serverName, tools) => tools),
     );
+  });
+
+  it('sends only canonical policy-eligible candidates into ranking/top-k', async () => {
+    mockGetPolicyConfig.mockResolvedValue({
+      toolPolicies: [
+        { id: 'read-only', effect: 'allow', serverId: 'chat-id', tool: 'list_messages' },
+      ],
+    });
+    mockSearchToolsByVector.mockResolvedValue([hit('chat::list_messages', 0.8, 0.8)]);
+    await search();
+    expect(mockSearchToolsByVector).toHaveBeenCalledWith(
+      expect.any(String),
+      10,
+      expect.any(Number),
+      ['chat'],
+      ['chat:chat::list_messages'],
+    );
+  });
+
+  describe('original tool names', () => {
+    beforeEach(() => {
+      mockGetServerConfigsInGroup.mockResolvedValue([
+        { name: 'chat', alias: 'messages', preserveToolNames: true, tools: 'all' },
+      ]);
+    });
+    it('uses the same original name for search and describe', async () => {
+      const payload = await search();
+      expect(payload.tools[0].name).toBe('list_messages');
+      expect(payload.tools[0].serverName).toBe('messages');
+      const result = await handleDescribeToolRequest('list_messages', 'smart-session');
+      expect(JSON.parse(result.content[0].text).tool.name).toBe('list_messages');
+    });
+    it('rejects catalog collisions even when search only returns one server', async () => {
+      mockGetServerConfigsInGroup.mockResolvedValue([
+        { name: 'chat', preserveToolNames: true },
+        { name: 'code', preserveToolNames: true },
+      ]);
+      initSmartRoutingService(
+        () =>
+          [
+            { name: 'chat', status: 'connected', enabled: true, tools: chatTools },
+            {
+              name: 'code',
+              status: 'connected',
+              enabled: true,
+              tools: [{ ...chatTools[0], name: 'code::list_messages' }],
+            },
+          ] as any,
+        jest.fn(async (_name, tools) => tools),
+        jest.fn(async (_group, _name, tools) => tools),
+      );
+      await expect(search()).rejects.toThrow('Ambiguous group tool name');
+      await expect(handleDescribeToolRequest('list_messages', 'smart-session')).rejects.toThrow(
+        'Ambiguous group tool name',
+      );
+    });
   });
 
   describe('scores', () => {
@@ -120,6 +183,46 @@ describe('smartRoutingService search_tools results', () => {
       const payload = await search();
 
       expect(payload.tools[0].score).toBe(0.78);
+    });
+  });
+
+  describe('stale index rows', () => {
+    const useChatTools = (tools: unknown[]) =>
+      initSmartRoutingService(
+        () => [{ name: 'chat', status: 'connected', enabled: true, tools }] as any,
+        jest.fn(async (_serverName, candidates) => candidates),
+        jest.fn(async (_group, _serverName, candidates) => candidates),
+      );
+
+    beforeEach(() => {
+      mockSearchToolsByVector.mockResolvedValue([
+        hit('chat::old_name', 0.9, 0.9),
+        hit('chat::list_messages', 0.62, 0.64),
+      ]);
+    });
+
+    it.each([false, true])(
+      'drops a hit missing from the loaded tool list (progressive disclosure: %s)',
+      async (progressiveDisclosure) => {
+        mockGetSmartRoutingConfig.mockResolvedValue({ progressiveDisclosure });
+        useChatTools(chatTools);
+
+        const payload = await search();
+
+        expect(payload.tools.map((tool: any) => tool.name)).toEqual(['chat::list_messages']);
+        expect(payload.metadata.totalResults).toBe(1);
+      },
+    );
+
+    it('keeps the stored hits while the server has no tool list', async () => {
+      useChatTools([]);
+
+      const payload = await search();
+
+      expect(payload.tools.map((tool: any) => tool.name)).toEqual([
+        'chat::old_name',
+        'chat::list_messages',
+      ]);
     });
   });
 
@@ -418,11 +521,48 @@ describe('smartRoutingService search_tools results', () => {
       expect(payload.metadata.guideline).not.toContain('Only the first');
     });
   });
+
+  describe('per-tool config', () => {
+    // Stored under the bare name, as a settings file or a direct API call writes it
+    const sendConfig = {
+      tools: { send_message: { enabled: true, description: 'Post.', hiddenParams: ['silent'] } },
+    };
+
+    beforeEach(() => {
+      chatTools[2].inputSchema = {
+        type: 'object',
+        properties: { text: { type: 'string' }, silent: { type: 'boolean' } },
+      };
+      mockFindAllServers.mockResolvedValue([{ name: 'chat', id: 'chat-id', ...sendConfig }]);
+      mockFindById.mockResolvedValue(sendConfig);
+      mockSearchToolsByVector.mockResolvedValue([hit('chat::send_message', 0.6, 0.6)]);
+    });
+
+    afterEach(() => {
+      chatTools[2].inputSchema = schema('text');
+    });
+
+    it('hides parameters and applies a bare-name description in search_tools hits', async () => {
+      const payload = await search('send a chat message');
+
+      expect(payload.tools[0].description).toBe('Post.');
+      expect(Object.keys(payload.tools[0].inputSchema.properties)).toEqual(['text']);
+    });
+
+    it('hides parameters and applies a bare-name description in describe_tool', async () => {
+      const result = await handleDescribeToolRequest('chat::send_message', 'smart-session');
+      const { tool } = JSON.parse(result.content[0].text);
+
+      expect(tool.description).toBe('Post.');
+      expect(Object.keys(tool.inputSchema.properties)).toEqual(['text']);
+    });
+  });
 });
 
 describe('smartRoutingService meta-tools with fullSchemaTopN', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockGetPolicyConfig.mockResolvedValue({});
     initSmartRoutingService(
       () => [{ name: 'chat', status: 'connected', enabled: true, tools: [] }] as any,
       jest.fn(async (_serverName, tools) => tools),

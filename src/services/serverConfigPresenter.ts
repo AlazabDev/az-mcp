@@ -1,3 +1,4 @@
+import { presentServerValues } from '../utils/serverValueVisibility.js';
 import type { CredentialSlot } from '../types/index.js';
 import { authorizationService, RequestPrincipal } from './authorizationService.js';
 
@@ -15,11 +16,14 @@ export interface PresentedServer<T> {
 }
 
 // Metadata a shared user legitimately needs. Everything else — including
-// url, command, args, env, headers, oauth, proxy, openapi, options and any
+// url, command, args, env, headers, oauth, proxy, openapi, graphql, options and any
 // unrecognized future field — is withheld.
 const SAFE_SERVER_CONFIG_FIELDS = [
   'name',
   'description',
+  'tags',
+  'repositoryUrl',
+  'documentationUrl',
   'type',
   'visibility',
   'owner',
@@ -45,17 +49,25 @@ const presentSafeServerConfig = (config: ServerConfigLike): ServerConfigLike => 
       safe[field] = clone(config[field]);
     }
   }
+  const rawOAuth = config.oauth as { enabled?: boolean; identityMode?: string } | undefined;
+  if (rawOAuth?.enabled !== false && rawOAuth?.identityMode === 'personal')
+    safe.oauth = { identityMode: 'personal' };
   if (Array.isArray(config.credentialTemplate)) {
-    safe.credentialTemplate = config.credentialTemplate.map(({ target, name, label }: CredentialSlot) => ({ target, name, ...(label ? { label } : {}) }));
+    safe.credentialTemplate = config.credentialTemplate.map(
+      ({ target, name, label, allowed }: CredentialSlot) => ({
+        target,
+        name,
+        ...(label ? { label } : {}),
+        ...(allowed ? { allowed: [...allowed] } : {}),
+      }),
+    );
   }
   // Explicit marker so callers (and the dashboard) can tell a restricted view
   // apart from "this server genuinely has no credentials".
   return { ...safe, configRestricted: true };
 };
 
-const presentSafeServerInfoOauth = (
-  oauth: Record<string, unknown>,
-): Record<string, unknown> => {
+const presentSafeServerInfoOauth = (oauth: Record<string, unknown>): Record<string, unknown> => {
   const safeOauth: Record<string, unknown> = {};
   for (const key of SAFE_SERVER_INFO_OAUTH_KEYS) {
     if (oauth[key] !== undefined) {
@@ -74,7 +86,7 @@ export const presentServerForPrincipal = <T extends object>(
   principal?: RequestPrincipal | null,
 ): PresentedServer<T> => {
   if (authorizationService.can('server.config.read', config as ServerConfigLike, principal)) {
-    return { view: 'full', data: clone(config) };
+    return { view: 'full', data: presentServerValues(clone(config)) };
   }
   return { view: 'safe', data: presentSafeServerConfig(config as ServerConfigLike) as T };
 };
@@ -103,13 +115,24 @@ export const presentServerInfoForPrincipal = <T extends object>(
   principal?: RequestPrincipal | null,
 ): T => {
   if (authorizationService.can('server.config.read', info as ServerConfigLike, principal)) {
-    return info;
+    const config = (info as ServerConfigLike).config;
+    return config && typeof config === 'object' && ('env' in config || 'headers' in config)
+      ? { ...info, config: presentServerValues(config) }
+      : info;
   }
 
   const entry = { ...(info as ServerConfigLike) };
 
   if (entry.oauth && typeof entry.oauth === 'object') {
-    entry.oauth = presentSafeServerInfoOauth(entry.oauth as Record<string, unknown>);
+    const oauth = entry.oauth as Record<string, unknown>;
+    entry.oauth =
+      oauth.identityMode === 'personal'
+        ? {
+            identityMode: 'personal',
+            connected: oauth.connected,
+            authorizationUrl: oauth.authorizationUrl,
+          }
+        : presentSafeServerInfoOauth(oauth);
   }
 
   if (entry.config && typeof entry.config === 'object') {

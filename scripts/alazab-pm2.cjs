@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports */
 // Invoke only this app's PM2 process; never restart all PM2 workloads.
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');

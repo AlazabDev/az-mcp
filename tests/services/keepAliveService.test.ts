@@ -1,5 +1,5 @@
 import { SSEClientTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { setupClientKeepAlive } from '../../src/services/keepAliveService.js';
+import { setupClientKeepAlive, clearClientKeepAlive } from '../../src/services/keepAliveService.js';
 import { ServerConfig, ServerInfo } from '../../src/types/index.js';
 
 const makeServerInfo = (
@@ -36,7 +36,25 @@ const createDeferred = <T>() => {
 
 describe('setupClientKeepAlive', () => {
   afterEach(() => {
+    jest.restoreAllMocks();
+    jest.clearAllTimers();
     jest.useRealTimers();
+  });
+
+  it('uses uncached discovery for modern servers without requiring tools or ping', async () => {
+    jest.useFakeTimers();
+    const ping = jest.fn().mockRejectedValue(new Error('Method not found'));
+    const info = makeServerInfo(
+      new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
+      ping,
+    );
+    const discover = jest.fn().mockResolvedValue({});
+    Object.assign(info.client!, { getProtocolEra: () => 'modern', discover });
+    await setupClientKeepAlive(info, { type: 'streamable-http', enableKeepAlive: true });
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(discover).toHaveBeenCalledWith(expect.objectContaining({ timeout: 5000 }));
+    expect(ping).not.toHaveBeenCalled();
+    expect(info.status).toBe('connected');
   });
 
   it('marks failed streamable-http servers disconnected when keep-alive is enabled', async () => {
@@ -113,6 +131,26 @@ describe('setupClientKeepAlive', () => {
     await Promise.resolve();
 
     expect(ping).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not restart recovery when a pending ping fails after keep-alive is cleared', async () => {
+    jest.useFakeTimers();
+    const pending = createDeferred<void>();
+    const ping = jest.fn().mockReturnValue(pending.promise);
+    const info = makeServerInfo(new SSEClientTransport(new URL('https://example.com/sse')), ping);
+    const reconnectServer = jest.fn().mockResolvedValue(undefined);
+    await setupClientKeepAlive(info, { type: 'sse', enableKeepAlive: true }, { reconnectServer });
+    await jest.advanceTimersByTimeAsync(60000);
+    expect(ping).toHaveBeenCalledTimes(1);
+
+    clearClientKeepAlive(info);
+    pending.reject(new Error('late timeout'));
+    await jest.advanceTimersByTimeAsync(10000);
+
+    expect(reconnectServer).not.toHaveBeenCalled();
+    expect(info.status).toBe('connected');
+    expect(info.error).toBeNull();
+    expect(info.keepAliveIntervalId).toBeUndefined();
   });
 
   it('ignores stale health check results after the client is cleared', async () => {
@@ -200,6 +238,7 @@ describe('setupClientKeepAlive', () => {
     jest.useFakeTimers();
     const ping = jest.fn();
     const reconnectServer = jest.fn().mockResolvedValue(undefined);
+    jest.spyOn(Math, 'random').mockReturnValue(0);
     const serverInfo = makeServerInfo(
       new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
       ping,
@@ -218,7 +257,7 @@ describe('setupClientKeepAlive', () => {
       { reconnectServer },
     );
 
-    await jest.advanceTimersByTimeAsync(60000);
+    await jest.advanceTimersByTimeAsync(10000);
 
     expect(reconnectServer).toHaveBeenCalledWith('remote-server');
     expect(ping).not.toHaveBeenCalled();
@@ -250,11 +289,51 @@ describe('setupClientKeepAlive', () => {
       { reconnectServer },
     );
 
-    await jest.advanceTimersByTimeAsync(60000);
+    await jest.advanceTimersByTimeAsync(10000);
 
     expect(reconnectServer).toHaveBeenCalledWith('remote-server');
     expect(serverInfo.status).toBe('connected');
     expect(serverInfo.error).toBeNull();
+  });
+
+  it('does not ping back to back when keepAliveInterval exceeds the timer range', async () => {
+    // Node runs a timer whose delay is above 2^31 - 1 ms after 1 ms instead.
+    const ping = jest.fn().mockResolvedValue({});
+    const serverInfo = makeServerInfo(
+      new SSEClientTransport(new URL('https://example.com/sse')),
+      ping,
+    );
+
+    await setupClientKeepAlive(serverInfo, {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enableKeepAlive: true,
+      keepAliveInterval: 30 * 24 * 60 * 60 * 1000,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    clearClientKeepAlive(serverInfo);
+
+    expect(ping).not.toHaveBeenCalled();
+  });
+
+  it('does not ping back to back when keepAliveInterval is negative', async () => {
+    // Node runs a timer whose delay is negative after 1 ms instead.
+    const ping = jest.fn().mockResolvedValue({});
+    const serverInfo = makeServerInfo(
+      new SSEClientTransport(new URL('https://example.com/sse')),
+      ping,
+    );
+
+    await setupClientKeepAlive(serverInfo, {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      enableKeepAlive: true,
+      keepAliveInterval: -1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    clearClientKeepAlive(serverInfo);
+
+    expect(ping).not.toHaveBeenCalled();
   });
 
   it('does not schedule checks when remote keep-alive is explicitly disabled', async () => {
@@ -290,6 +369,76 @@ describe('setupClientKeepAlive', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  it.each([false, undefined])(
+    'retries outages with backoff without health checks (%s)',
+    async (enableKeepAlive) => {
+      jest.useFakeTimers();
+      jest.spyOn(Math, 'random').mockReturnValue(0);
+      const info = makeServerInfo(
+        new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
+        jest.fn(),
+        'disconnected',
+      );
+      const reconnectServer = jest.fn().mockRejectedValue(new Error('offline'));
+      const config = { type: 'streamable-http' as const, enableKeepAlive };
+      await setupClientKeepAlive(info, config, { reconnectServer });
+      for (const delay of [5000, 10000, 20000, 40000, 80000, 150000, 150000]) {
+        expect(info.recovery?.nextAttemptAt).toBe(Date.now() + delay);
+        await jest.advanceTimersByTimeAsync(delay - 1);
+        const attempts = reconnectServer.mock.calls.length;
+        await jest.advanceTimersByTimeAsync(1);
+        expect(reconnectServer).toHaveBeenCalledTimes(attempts + 1);
+        expect(info.recovery?.lastAttemptAt).toBe(Date.now());
+      }
+      info.status = 'connected';
+      await setupClientKeepAlive(info, config, { reconnectServer });
+      expect(info.recovery).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('does not postpone an existing recovery after another failed call', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+    const info = makeServerInfo(
+      new SSEClientTransport(new URL('https://example.com/sse')),
+      jest.fn(),
+      'disconnected',
+    );
+    const reconnectServer = jest.fn().mockResolvedValue(undefined);
+    await setupClientKeepAlive(info, { type: 'sse' }, { reconnectServer });
+    const scheduled = info.recovery?.nextAttemptAt;
+    await jest.advanceTimersByTimeAsync(4000);
+    await setupClientKeepAlive(info, { type: 'sse' }, { reconnectServer });
+    expect(info.recovery?.nextAttemptAt).toBe(scheduled);
+    expect(jest.getTimerCount()).toBe(1);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(reconnectServer).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['disabled', 'oauth', 'connected', 'cleared'])(
+    'cancels scheduled recovery when %s',
+    async (state) => {
+      jest.useFakeTimers();
+      const info = makeServerInfo(
+        new SSEClientTransport(new URL('https://example.com/sse')),
+        jest.fn(),
+        'disconnected',
+      );
+      const reconnectServer = jest.fn();
+      await setupClientKeepAlive(info, { type: 'sse' }, { reconnectServer });
+      if (state === 'disabled') info.enabled = false;
+      if (state === 'oauth') info.status = 'oauth_required';
+      if (state === 'connected') info.status = 'connected';
+      if (state === 'cleared') clearClientKeepAlive(info);
+      else await setupClientKeepAlive(info, { type: 'sse' }, { reconnectServer });
+      await jest.advanceTimersByTimeAsync(300000);
+      expect(reconnectServer).not.toHaveBeenCalled();
+      expect(info.recovery).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
   it('does not schedule checks for stdio servers', async () => {
     jest.useFakeTimers();
     const serverInfo = makeServerInfo(undefined, jest.fn());
@@ -302,6 +451,32 @@ describe('setupClientKeepAlive', () => {
     await setupClientKeepAlive(serverInfo, serverConfig);
 
     expect(serverInfo.keepAliveIntervalId).toBeUndefined();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('transitions to oauth_required and stops retrying when keep-alive hits an expired OAuth token', async () => {
+    jest.useFakeTimers();
+    const ping = jest.fn().mockRejectedValue(new Error('OAuth access token expired; reconnect'));
+    const reconnectServer = jest.fn().mockResolvedValue(undefined);
+    const serverInfo = makeServerInfo(
+      new StreamableHTTPClientTransport(new URL('https://example.com/mcp')),
+      ping,
+    );
+
+    await setupClientKeepAlive(
+      serverInfo,
+      { type: 'streamable-http', url: 'https://example.com/mcp', enableKeepAlive: true },
+      { reconnectServer },
+    );
+
+    await jest.advanceTimersByTimeAsync(60000);
+
+    expect(ping).toHaveBeenCalledTimes(1);
+    expect(serverInfo.status).toBe('oauth_required');
+    expect(serverInfo.error).toBeNull();
+    expect(serverInfo.recovery).toBeUndefined();
+    expect(serverInfo.keepAliveIntervalId).toBeUndefined();
+    expect(reconnectServer).not.toHaveBeenCalled();
     expect(jest.getTimerCount()).toBe(0);
   });
 });

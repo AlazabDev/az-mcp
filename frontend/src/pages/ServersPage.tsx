@@ -1,28 +1,46 @@
-import React, { useMemo, useState, useEffect, useRef } from 'react';
+import React, { useCallback, useMemo, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Plus, RefreshCw, Search, Upload, FileCode, AlertCircle, X } from 'lucide-react';
 import { Server } from '@/types';
 import ServerCard from '@/components/ServerCard';
 import AddServerForm from '@/components/AddServerForm';
 import EditServerForm from '@/components/EditServerForm';
+import type { ServerFormTab } from '@/utils/serverFormUi';
 import McpbUploadForm from '@/components/McpbUploadForm';
 import JSONImportForm from '@/components/JSONImportForm';
 import Pagination from '@/components/ui/Pagination';
+import { Select } from '@/components/ui/Select';
 import { useServerData } from '@/hooks/useServerData';
+import { useRuntimeSettings } from '@/hooks/useSettingsData';
+import { useToolBaselines } from '@/hooks/useNewTools';
+import { useAuth } from '@/contexts/AuthContext';
+import { serverCostRevision } from '@/utils/costRevision';
 import { useCostData } from '@/hooks/useCostData';
-import { selectServerPage, getServerFilterCounts, type ServerFilter } from '@/utils/serverFilters';
+import {
+  filterServers,
+  selectServerPage,
+  getServerFilterCounts,
+  type ServerFilter,
+} from '@/utils/serverFilters';
 import { resolveDuplicateResponse } from '@/utils/serverDuplicate';
+import {
+  buildTagFilterOptions,
+  getServerTagOptions,
+  serverHasTag,
+  shouldClearTagFilter,
+  tagKey,
+} from '@/utils/serverTags';
 
 const ServersPage: React.FC = () => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const {
-    servers,
     allServers,
     error,
     setError,
     isLoading,
+    hasLoadedServers,
     currentPage,
     serversPerPage,
     setCurrentPage,
@@ -38,14 +56,18 @@ const ServersPage: React.FC = () => {
     triggerRefresh,
   } = useServerData({ refreshOnMount: true });
 
-  const { serverCosts, refetch: refetchCost } = useCostData();
-
-  // Re-fetch context footprint whenever server data changes (toggle, reload, edit).
-  useEffect(() => {
-    refetchCost();
-  }, [servers, refetchCost]);
+  const { serverCosts } = useCostData(serverCostRevision(allServers));
+  const { nameSeparator, initialLoading } = useRuntimeSettings();
+  const { auth } = useAuth();
+  useToolBaselines(
+    allServers,
+    nameSeparator,
+    auth.user?.username,
+    hasLoadedServers && !initialLoading && !auth.loading,
+  );
 
   const [editingServer, setEditingServer] = useState<Server | null>(null);
+  const [editingInitialTab, setEditingInitialTab] = useState<ServerFormTab | undefined>(undefined);
   const [duplicateServer, setDuplicateServer] = useState<Server | null>(null);
   const [duplicatingServer, setDuplicatingServer] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -53,14 +75,50 @@ const ServersPage: React.FC = () => {
   const [showJsonImport, setShowJsonImport] = useState(false);
   const [filter, setFilter] = useState<ServerFilter>('all');
   const [search, setSearch] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tagFilter = tagKey(searchParams.get('tag') ?? '');
+  const setTagFilter = useCallback(
+    (value: string) =>
+      setSearchParams(
+        (previous) => {
+          const next = new URLSearchParams(previous);
+          if (value) {
+            next.set('tag', value);
+          } else {
+            next.delete('tag');
+          }
+          return next;
+        },
+        { replace: true },
+      ),
+    [setSearchParams],
+  );
 
   const counts = useMemo(() => getServerFilterCounts(allServers), [allServers]);
+  const tabCounts = useMemo(
+    () =>
+      tagFilter
+        ? getServerFilterCounts(allServers.filter((server) => serverHasTag(server, tagFilter)))
+        : counts,
+    [allServers, tagFilter, counts],
+  );
+  const tagOptions = useMemo(
+    () => buildTagFilterOptions(filterServers(allServers, filter), allServers, tagFilter),
+    [allServers, filter, tagFilter],
+  );
+  const allTagOptions = useMemo(() => getServerTagOptions(allServers), [allServers]);
+
+  useEffect(() => {
+    if (shouldClearTagFilter(tagFilter, hasLoadedServers, allTagOptions)) {
+      setTagFilter('');
+    }
+  }, [hasLoadedServers, allTagOptions, tagFilter, setTagFilter]);
 
   // Filter against the full list and paginate the filtered result client-side,
   // so status filters reach servers that live on other pagination pages.
   const { servers: visibleServers, pagination: clientPagination } = useMemo(
-    () => selectServerPage(allServers, filter, search, currentPage, serversPerPage),
-    [allServers, filter, search, currentPage, serversPerPage],
+    () => selectServerPage(allServers, filter, search, currentPage, serversPerPage, tagFilter),
+    [allServers, filter, search, currentPage, serversPerPage, tagFilter],
   );
 
   // Sync currentPage when client-side pagination clamps it (filter/search narrows results).
@@ -88,13 +146,16 @@ const ServersPage: React.FC = () => {
   // sharing one counter would let a click in one flow discard the other's
   // in-flight response.
   const editRequestId = useRef(0); // bumped on every accepted click
-  const handleEditClick = async (server: Server) => {
+  const handleEditClick = async (server: Server, initialTab?: ServerFormTab) => {
     const requestId = ++editRequestId.current;
     const fullServerData = await handleServerEdit(server);
     // Drop a stale response: a newer click superseded this request, so
     // committing it would open the modal for the wrong server.
     if (requestId !== editRequestId.current) return;
-    if (fullServerData) setEditingServer(fullServerData);
+    if (fullServerData) {
+      setEditingInitialTab(initialTab);
+      setEditingServer(fullServerData);
+    }
   };
 
   // Duplicate pre-fills the add form, so it needs the same full stored
@@ -155,17 +216,22 @@ const ServersPage: React.FC = () => {
   return (
     <div>
       {/* Header */}
-      <div className="flex items-end justify-between gap-4 mb-6">
+      <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
         <div>
           <h1 className="hub-h1">{t('pages.servers.title')}</h1>
           <p className="hub-sub">
-            <span className="hub-num">{counts.all}</span> {t('nav.servers').toLowerCase()} ·{' '}
+            <span className="hub-num">{counts.all}</span> {t('common.countServer', { count: counts.all })} ·{' '}
             <span className="hub-num">{counts.online}</span> {t('status.online')} ·{' '}
+            {counts.requestScoped > 0 && (
+              <>
+                <span className="hub-num">{counts.requestScoped}</span> {t('status.requestScoped')} ·{' '}
+              </>
+            )}
             <span className="hub-num">{counts.issues}</span>{' '}
             {t('common.inactive') || 'issues'}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button className="hub-btn" onClick={() => navigate('/market')}>
             <Plus size={13} /> {t('nav.market')}
           </button>
@@ -219,15 +285,18 @@ const ServersPage: React.FC = () => {
       {/* Toolbar */}
       <div className="flex items-center gap-2 mb-4 flex-wrap">
         <div
-          className="hub-card flex items-center"
+          className="hub-card flex flex-wrap items-center"
           style={{ padding: 2, borderRadius: 7, background: 'var(--hub-surface)' }}
         >
           {(
             [
-              ['all', t('common.all') || 'All', counts.all],
-              ['online', t('status.online'), counts.online],
-              ['issues', t('common.inactive') || 'Issues', counts.issues],
-              ['disabled', t('pages.dashboard.disabledServers') || 'Disabled', counts.disabled],
+              ['all', t('common.all') || 'All', tabCounts.all],
+              ['online', t('status.online'), tabCounts.online],
+              ...(counts.requestScoped > 0 || filter === 'requestScoped'
+                ? [['requestScoped', t('status.requestScoped'), tabCounts.requestScoped]]
+                : []),
+              ['issues', t('common.inactive') || 'Issues', tabCounts.issues],
+              ['disabled', t('pages.dashboard.disabledServers') || 'Disabled', tabCounts.disabled],
             ] as [ServerFilter, string, number][]
           ).map(([k, l, n]) => (
             <button
@@ -250,6 +319,24 @@ const ServersPage: React.FC = () => {
           ))}
         </div>
 
+        {allTagOptions.length > 0 && (
+          <Select
+            value={tagFilter}
+            onChange={(nextValue) => setTagFilter(nextValue)}
+            aria-label={t('server.tagFilter')}
+            size="sm"
+            mutedWhenEmpty
+            style={{ maxWidth: 200 }}
+            options={[
+              { value: '', label: t('server.allTags') },
+              ...tagOptions.map(({ value, label, count }) => ({
+                value,
+                label: `${label} (${count})`,
+              })),
+            ]}
+          />
+        )}
+
         <div
           className="hub-card flex items-center gap-2 px-2.5 flex-1"
           style={{ height: 30, background: 'var(--hub-surface)', maxWidth: 360 }}
@@ -260,7 +347,7 @@ const ServersPage: React.FC = () => {
             onChange={(e) => setSearch(e.target.value)}
             className="flex-1 bg-transparent outline-none text-[13px]"
             style={{ color: 'var(--hub-ink)' }}
-            placeholder={t('market.searchPlaceholder') || 'Search…'}
+            placeholder={t('server.searchPlaceholder') || 'Search…'}
           />
           {search && (
             <button onClick={() => setSearch('')} className="hub-icon-btn sm">
@@ -270,12 +357,12 @@ const ServersPage: React.FC = () => {
         </div>
 
         <div className="ml-auto hub-mono text-[12px]" style={{ color: 'var(--hub-ink-3)' }}>
-          {clientPagination.total}/{allServers.length}
+          {hasLoadedServers ? `${clientPagination.total}/${allServers.length}` : '—'}
         </div>
       </div>
 
       {/* List */}
-      {isLoading && servers.length === 0 ? (
+      {isLoading && allServers.length === 0 ? (
         <div className="hub-card p-6 flex items-center justify-center">
           <div className="flex flex-col items-center gap-2">
             <RefreshCw size={20} className="animate-spin" style={{ color: 'var(--hub-ink-3)' }} />
@@ -284,11 +371,11 @@ const ServersPage: React.FC = () => {
         </div>
       ) : visibleServers.length === 0 ? (
         <div className="hub-card p-10 text-center" style={{ color: 'var(--hub-ink-3)' }}>
-          <p>{servers.length === 0 ? t('app.noServers') : t('market.noServers')}</p>
+          <p>{allServers.length === 0 ? t('app.noServers') : t('market.noServers')}</p>
         </div>
       ) : (
         <>
-          <div className="flex flex-col">
+          <div className="@container flex flex-col">
             {visibleServers.map((server) => (
               <ServerCard
                 key={server.name}
@@ -308,7 +395,7 @@ const ServersPage: React.FC = () => {
             ))}
           </div>
 
-          <div className="flex items-center mt-4 text-[12px]" style={{ color: 'var(--hub-ink-3)' }}>
+          <div className="flex flex-col items-center gap-2 mt-4 text-[12px] sm:flex-row" style={{ color: 'var(--hub-ink-3)' }}>
             <div className="flex-[2]">
               {t('common.showing', {
                 start: (clientPagination.page - 1) * clientPagination.limit + 1,
@@ -328,19 +415,20 @@ const ServersPage: React.FC = () => {
             </div>
             <div className="flex-[2] flex items-center justify-end gap-2">
               <label htmlFor="perPage">{t('common.itemsPerPage')}:</label>
-              <select
+              <Select
                 id="perPage"
-                value={serversPerPage}
-                onChange={(e) => setServersPerPage(Number(e.target.value))}
+                value={String(serversPerPage)}
+                onChange={(nextValue) => setServersPerPage(Number(nextValue))}
                 disabled={isLoading}
-                className="hub-input"
-                style={{ height: 26, width: 70, padding: '0 6px', fontSize: 12 }}
-              >
-                <option value={5}>5</option>
-                <option value={10}>10</option>
-                <option value={20}>20</option>
-                <option value={50}>50</option>
-              </select>
+                size="sm"
+                style={{ width: 70 }}
+                options={[
+                  { value: '5', label: '5' },
+                  { value: '10', label: '10' },
+                  { value: '20', label: '20' },
+                  { value: '50', label: '50' },
+                ]}
+              />
             </div>
           </div>
         </>
@@ -349,11 +437,16 @@ const ServersPage: React.FC = () => {
       {editingServer && (
         <EditServerForm
           server={editingServer}
+          initialTab={editingInitialTab}
           onEdit={() => {
             setEditingServer(null);
+            setEditingInitialTab(undefined);
             triggerRefresh();
           }}
-          onCancel={() => setEditingServer(null)}
+          onCancel={() => {
+            setEditingServer(null);
+            setEditingInitialTab(undefined);
+          }}
         />
       )}
       {showMcpbUpload && (

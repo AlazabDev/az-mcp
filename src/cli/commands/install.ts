@@ -5,14 +5,17 @@ import { GlobalFlags, buildClient, resolveTarget, resolveTargetForPublic } from 
 import { extractFlags } from '../parse-args.js';
 import { green, printJson, printLine, printWarn } from '../output.js';
 import { promptLine } from '../prompts.js';
+import { isDiscoveryDisabledError, notEnabledHint } from './discover.js';
 
 // Local mirrors of the #809 controller's response shape. See
 // `src/controllers/discoveryController.ts` on the implement-issue-809 branch.
 
 interface InstallSnippet {
-  command: string;
-  args: string[];
+  command?: string;
+  args?: string[];
   env?: Record<string, string>;
+  url?: string; // hosted servers have a url instead of a command
+  headers?: Record<string, string>;
 }
 
 interface InstallResponse {
@@ -34,7 +37,10 @@ type Destination = 'hub' | 'file' | 'stdout';
 export interface InstallDeps {
   sourceClient?: ApiClient; // marketplace source (no auth needed)
   destClient?: ApiClient; // active profile hub (auth needed for /api/servers)
-  fs?: Pick<typeof fs, 'readFileSync' | 'writeFileSync' | 'existsSync' | 'renameSync'>;
+  fs?: Pick<
+    typeof fs,
+    'readFileSync' | 'writeFileSync' | 'existsSync' | 'renameSync' | 'statSync' | 'chmodSync'
+  >;
   prompts?: { line: (q: string) => Promise<string> };
 }
 
@@ -43,8 +49,10 @@ export async function run(
   globals: GlobalFlags,
   deps: InstallDeps = {},
 ): Promise<void> {
+  // --env is listed so its KEY=VALUE is not taken as the server name when it
+  // comes first; collectEnvOverrides reads every occurrence from `args`.
   const { positional, flags } = extractFlags(args, {
-    valued: ['--remote', '--type', '--to', '--out'],
+    valued: ['--remote', '--type', '--to', '--out', '--env'],
     boolean: ['--yes', '--force', '--dry-run'],
   });
 
@@ -79,7 +87,15 @@ export async function run(
       `/discovery/servers/${encodeURIComponent(name)}/install${typeQuery}`,
     );
   } catch (e) {
-    if (e instanceof CliApiError && e.status === 404) {
+    if (isDiscoveryDisabledError(e)) {
+      throw new CliUsageError(notEnabledHint());
+    }
+    if (
+      e instanceof CliApiError &&
+      e.status === 404 &&
+      e.body !== null &&
+      typeof e.body === 'object'
+    ) {
       // Surface the server's message verbatim so the "no 'docker' installation
       // method" hint reaches the user. discoveryController returns it in body.message.
       throw new CliUsageError(e.message);
@@ -88,16 +104,20 @@ export async function run(
   }
 
   const install = envelope.data;
-  if (!install || !install.mcpServers) {
+  const snippetKey = Object.keys(install?.mcpServers ?? {})[0];
+  const snippet = install?.mcpServers?.[snippetKey];
+  // Hubs that predate hosted installs answer with a snippet that has neither.
+  if (!install || !snippet || (!snippet.command && !snippet.url)) {
     throw new CliUsageError('Marketplace response did not include an install snippet.');
   }
 
   // Merge --env overrides into the resolved snippet. The user explicitly
   // passed these so we add new keys too (e.g. DEBUG=1, optional provider keys)
   // rather than restricting overrides to whatever the marketplace declared.
-  const snippetKey = Object.keys(install.mcpServers)[0];
-  const snippet = install.mcpServers[snippetKey];
-  if (Object.keys(envOverrides).length > 0) {
+  // A hosted server has no process to give them to: they fill its headers.
+  if (snippet.url) {
+    fillHeaders(install, snippet, envOverrides);
+  } else if (Object.keys(envOverrides).length > 0) {
     snippet.env = { ...(snippet.env ?? {}), ...envOverrides };
   }
 
@@ -138,6 +158,36 @@ function collectEnvOverrides(argv: string[]): Record<string, string> {
     }
   }
   return out;
+}
+
+// Replace each ${NAME} in the headers with the matching --env value.
+function fillHeaders(
+  install: InstallResponse,
+  snippet: InstallSnippet,
+  values: Record<string, string>,
+): void {
+  const unused = new Set(Object.keys(values));
+  const unset = new Set<string>();
+  const headers = snippet.headers ?? {};
+  for (const [header, template] of Object.entries(headers)) {
+    headers[header] = template.replace(/\$\{(\w+)\}/g, (reference, name: string) => {
+      unused.delete(name);
+      // An empty value, such as --env KEY=$UNSET, does not fill it either.
+      if (Object.prototype.hasOwnProperty.call(values, name) && values[name]) return values[name];
+      unset.add(name);
+      return reference;
+    });
+  }
+  if (unused.size > 0) {
+    throw new CliUsageError(
+      `No header of the "${install.installationType}" installation uses ${[...unused].join(', ')}. ` +
+        `Available types: ${install.availableTypes.join(', ')}.`,
+    );
+  }
+  // Not an error: a hub can also expand ${NAME} from its own environment.
+  if (unset.size > 0) {
+    printWarn(`Headers still contain placeholders: ${[...unset].join(', ')}. Pass --env KEY=VALUE.`);
+  }
 }
 
 async function fillRequiredEnv(
@@ -186,7 +236,8 @@ function writeToFile(
   }
   const reader = deps.fs ?? fs;
   let existing: { mcpServers?: Record<string, unknown> } = {};
-  if (reader.existsSync(outPath)) {
+  const fileExists = reader.existsSync(outPath);
+  if (fileExists) {
     try {
       existing = JSON.parse(reader.readFileSync(outPath, 'utf8'));
     } catch (e) {
@@ -205,8 +256,14 @@ function writeToFile(
   }
   // Atomic write: a crashed write must not leave a half-written config (the
   // target may be the user's primary Claude Desktop / OpenClaw config).
+  // The rename replaces the file, so carry its permissions over: a 0600 config
+  // holding API keys must not become world-readable.
+  const existingMode = fileExists ? reader.statSync(outPath).mode & 0o777 : undefined;
   const tmp = `${outPath}.tmp.${process.pid}`;
-  reader.writeFileSync(tmp, JSON.stringify(merged, null, 2));
+  reader.writeFileSync(tmp, JSON.stringify(merged, null, 2), { mode: existingMode ?? 0o666 });
+  if (existingMode !== undefined) {
+    reader.chmodSync(tmp, existingMode);
+  }
   reader.renameSync(tmp, outPath);
   printLine(green(`Wrote ${Object.keys(install.mcpServers).length} server(s) to ${outPath}.`));
 }
@@ -219,13 +276,15 @@ async function writeToHub(
 ): Promise<void> {
   const dest = deps.destClient ?? buildClient(resolveTarget(globals));
   const snippet = install.mcpServers[snippetKey];
-  const config = {
-    type: 'stdio' as const,
-    command: snippet.command,
-    args: snippet.args,
-    env: snippet.env,
-    enabled: true,
-  };
+  const config = snippet.url
+    ? { type: 'streamable-http', url: snippet.url, headers: snippet.headers, enabled: true }
+    : {
+        type: 'stdio',
+        command: snippet.command,
+        args: snippet.args,
+        env: snippet.env,
+        enabled: true,
+      };
   await dest.post('/api/servers', { name: snippetKey, config });
   printLine(
     green(

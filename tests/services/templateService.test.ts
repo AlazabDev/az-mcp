@@ -32,6 +32,58 @@ describe('templateService', () => {
     jest.clearAllMocks();
   });
 
+  it('round-trips Skills delivery and rejects unsupported template values', async () => {
+    mockServerDao.findAll.mockResolvedValue([]);
+    mockGroupDao.findAll.mockResolvedValue([
+      { id: 'g1', name: 'Team', servers: [], skillsDelivery: 'off' },
+    ]);
+    mockGroupDao.findByName.mockResolvedValue(null);
+    mockCreateGroup.mockResolvedValue({ id: 'new', name: 'Team' });
+
+    const template = await exportTemplate({ name: 'Skills' });
+    expect(template.groups[0]).toMatchObject({ skillsDelivery: 'off' });
+    expect((await importTemplate(template, 'admin')).groupsCreated).toBe(1);
+    expect(mockCreateGroup).toHaveBeenCalledWith('Team', undefined, [], 'admin', {
+      skillsDelivery: 'off',
+    });
+
+    mockCreateGroup.mockClear();
+    const invalid = {
+      ...template,
+      groups: [{ ...template.groups[0], skillsDelivery: 'invalid' }],
+    };
+    expect((await importTemplate(invalid, 'admin')).groupsCreated).toBe(0);
+    expect(mockCreateGroup).not.toHaveBeenCalled();
+  });
+
+  it('fails template groups with an empty or non-string name and trims valid ones', async () => {
+    mockServerDao.findAll.mockResolvedValue([]);
+    mockGroupDao.findByName.mockResolvedValue(null);
+    mockCreateGroup.mockResolvedValue({ id: 'new', name: 'team' });
+
+    const result = await importTemplate(
+      {
+        version: '1.0',
+        name: 'Names',
+        servers: {},
+        groups: [{ name: '' }, { name: '   ' }, { name: 42 }, { name: ' team ', servers: [] }],
+      },
+      'admin',
+    );
+
+    const message = 'Group name must be a non-empty string';
+    expect(result.details).toEqual([
+      { type: 'group', name: '', action: 'failed', message },
+      { type: 'group', name: '   ', action: 'failed', message },
+      { type: 'group', name: '', action: 'failed', message },
+      { type: 'group', name: 'team', action: 'created' },
+    ]);
+    expect(result.groupsCreated).toBe(1);
+    expect(mockCreateGroup).toHaveBeenCalledTimes(1);
+    expect(mockCreateGroup.mock.calls[0][0]).toBe('team');
+    expect(mockGroupDao.findByName).toHaveBeenCalledWith('team');
+  });
+
   describe('exportTemplate', () => {
     it('should export all groups and their servers', async () => {
       mockServerDao.findAll.mockResolvedValue([
@@ -51,8 +103,8 @@ describe('templateService', () => {
       expect(template.servers['server1']).toBeDefined();
       expect(template.servers['server2']).toBeDefined();
       // Secret should be stripped
-      expect(template.servers['server1'].env?.API_KEY).toBe('${API_KEY}');
-      expect(template.requiredEnvVars).toContain('API_KEY');
+      expect(template.servers['server1'].env?.API_KEY).toBe('${MCPHUB_SERVER1_ENV_API_KEY}');
+      expect(template.requiredEnvVars).toContain('MCPHUB_SERVER1_ENV_API_KEY');
     });
 
     it('should filter by specific group IDs', async () => {
@@ -149,24 +201,109 @@ describe('templateService', () => {
       ]);
     });
 
-    it('should preserve existing ${PLACEHOLDER} patterns', async () => {
+    it('preserves explicit OAuth metadata in exported templates', async () => {
+      const authorizationServerMetadata = {
+        issuer: 'https://as.example.com',
+        authorization_endpoint: 'https://as.example.com/authorize',
+        token_endpoint: 'https://as.example.com/token',
+        response_types_supported: ['code'],
+        code_challenge_methods_supported: ['S256'],
+      };
       mockServerDao.findAll.mockResolvedValue([
-        { name: 's1', command: 'npx', env: { TOKEN: '${MY_TOKEN}', REGION: 'us-east-1' } },
+        { name: 's1', type: 'streamable-http', url: 'https://private.example/mcp',
+          oauth: { clientId: 'client', identityMode: 'personal', authorizationServerMetadata,
+            authorizationParams: { access_type: 'offline', prompt: 'consent' },
+            authorizationRelay: { allowedRedirectOrigins: ['https://login.example.com'] } } },
       ]);
-      mockGroupDao.findAll.mockResolvedValue([
-        { id: 'g1', name: 'G', servers: ['s1'] },
+      mockGroupDao.findAll.mockResolvedValue([{ id: 'g1', name: 'G', servers: ['s1'] }]);
+      const template = await exportTemplate({ name: 'Test' });
+      expect(template.servers.s1.oauth?.authorizationServerMetadata).toEqual(authorizationServerMetadata);
+      expect(template.servers.s1.oauth?.identityMode).toBe('personal');
+      expect(template.servers.s1.oauth?.authorizationParams).toEqual({
+        access_type: 'offline',
+        prompt: 'consent',
+      });
+      expect(template.servers.s1.oauth?.authorizationRelay).toEqual({
+        allowedRedirectOrigins: ['https://login.example.com'],
+      });
+    });
+
+    it('exports repository and documentation links and omits absent ones (#1495)', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        {
+          name: 's1',
+          command: 'npx',
+          repositoryUrl: 'https://github.com/owner/repo',
+          documentationUrl: 'https://docs.example.com',
+        },
+        { name: 's2', command: 'npx' },
       ]);
+      mockGroupDao.findAll.mockResolvedValue([{ id: 'g1', name: 'G', servers: ['s1', 's2'] }]);
 
       const template = await exportTemplate({ name: 'Test' });
 
-      expect(template.servers['s1'].env?.TOKEN).toBe('${MY_TOKEN}');
-      expect(template.servers['s1'].env?.REGION).toBe('us-east-1');
-      expect(template.requiredEnvVars).toContain('MY_TOKEN');
+      expect(template.servers.s1.repositoryUrl).toBe('https://github.com/owner/repo');
+      expect(template.servers.s1.documentationUrl).toBe('https://docs.example.com');
+      expect(template.servers.s2).not.toHaveProperty('repositoryUrl');
+      expect(template.servers.s2).not.toHaveProperty('documentationUrl');
+    });
+
+    it('exports server tags and omits an empty tag list (#1506)', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        { name: 's1', command: 'npx', tags: ['db', 'prod'] },
+        { name: 's2', command: 'npx', tags: [] },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([{ id: 'g1', name: 'G', servers: ['s1', 's2'] }]);
+
+      const template = await exportTemplate({ name: 'Test' });
+
+      expect(template.servers.s1.tags).toEqual(['db', 'prod']);
+      expect(template.servers.s2).not.toHaveProperty('tags');
+    });
+
+    it('exports an explicit Skills proxy opt-out', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        { name: 's1', type: 'streamable-http', url: 'https://example.com/mcp', proxySkills: false },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([{ id: 'g1', name: 'G', servers: ['s1'] }]);
+      expect((await exportTemplate({ name: 'Test' })).servers.s1.proxySkills).toBe(false);
+    });
+
+    it('preserves standalone variable references and replaces hidden literal values', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        {
+          name: 's1',
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          env: { TOKEN: '${MY_TOKEN}', CUSTOM: '${team-token}', REGION: 'us-east-1' },
+          headers: { 'X-Key': '$HEADER_TOKEN', Authorization: 'synthetic ${OTHER_TOKEN}' },
+          visibleValues: { env: ['REGION'] },
+        },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([{ id: 'g1', name: 'G', servers: ['s1'] }]);
+
+      const template = await exportTemplate({ name: 'Test' });
+
+      expect(template.servers.s1.env).toEqual({
+        TOKEN: '${MY_TOKEN}',
+        CUSTOM: '${team-token}',
+        REGION: 'us-east-1',
+      });
+      expect(template.servers.s1.headers).toEqual({
+        'X-Key': '$HEADER_TOKEN',
+        Authorization: '${MCPHUB_S1_HEADER_AUTHORIZATION}',
+      });
+      expect(template.requiredEnvVars).toEqual([
+        'HEADER_TOKEN',
+        'MCPHUB_S1_HEADER_AUTHORIZATION',
+        'MY_TOKEN',
+        'team-token',
+      ]);
     });
 
     it('should strip Authorization headers', async () => {
       mockServerDao.findAll.mockResolvedValue([
-        { name: 's1', type: 'sse', url: 'http://example.com', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' } },
+        { name: 's1', type: 'sse', url: 'http://example.com', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json' }, visibleValues: { headers: ['Content-Type'] } },
       ]);
       mockGroupDao.findAll.mockResolvedValue([
         { id: 'g1', name: 'G', servers: [{ name: 's1', tools: 'all' }] },
@@ -174,9 +311,48 @@ describe('templateService', () => {
 
       const template = await exportTemplate({ name: 'Test' });
 
-      expect(template.servers['s1'].headers?.Authorization).toBe('${AUTHORIZATION}');
+      expect(template.servers['s1'].headers?.Authorization).toBe('${MCPHUB_S1_HEADER_AUTHORIZATION}');
       expect(template.servers['s1'].headers?.['Content-Type']).toBe('application/json');
-      expect(template.requiredEnvVars).toContain('AUTHORIZATION');
+      expect(template.requiredEnvVars).toContain('MCPHUB_S1_HEADER_AUTHORIZATION');
+    });
+
+    it('gives distinct placeholders to hidden keys across servers and header names', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        { name: 'remote-a', url: 'https://example.com/a', headers: { 'X-Key': 'a', 'X_Key': 'b' } },
+        { name: 'remote_a', url: 'https://example.com/b', headers: { 'X-Key': 'c' } },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([
+        { id: 'g1', name: 'G', servers: ['remote-a', 'remote_a'] },
+      ]);
+      const result = await exportTemplate({ name: 'Test' });
+      const placeholders = Object.values(result.servers).flatMap(({ headers }) =>
+        Object.values(headers ?? {}),
+      );
+
+      expect(new Set(placeholders).size).toBe(3);
+      for (const value of placeholders) expect(value).toMatch(/^\$\{[A-Z_][A-Z0-9_]*\}$/);
+      expect(result.requiredEnvVars).toHaveLength(3);
+    });
+
+    it('reserves explicit references before assigning placeholders to hidden values', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        { name: 'remote', url: 'https://example.com/a', headers: { 'X-Key': 'test-value' } },
+        {
+          name: 'other',
+          url: 'https://example.com/b',
+          headers: { 'X-Custom': '${MCPHUB_REMOTE_HEADER_X_KEY}' },
+        },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([
+        { id: 'g1', name: 'G', servers: ['remote', 'other'] },
+      ]);
+      const result = await exportTemplate({ name: 'Test' });
+
+      expect(result.servers.other.headers?.['X-Custom']).toBe('${MCPHUB_REMOTE_HEADER_X_KEY}');
+      expect(result.servers.remote.headers?.['X-Key']).toBe('${MCPHUB_REMOTE_HEADER_X_KEY_2}');
+      expect(result.requiredEnvVars).toEqual([
+        'MCPHUB_REMOTE_HEADER_X_KEY', 'MCPHUB_REMOTE_HEADER_X_KEY_2',
+      ]);
     });
 
     it('should preserve non-secret proxy and oauth metadata and inline OpenAPI schema', async () => {
@@ -344,6 +520,42 @@ describe('templateService', () => {
       expect(JSON.stringify(template)).not.toContain('basic-secret');
       expect(JSON.stringify(template)).not.toContain('bearer-secret');
     });
+
+    it('keeps per-tool fileStaging and the staging adapter, without shared trust (R46)', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        {
+          name: 'sftp',
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+          staging: { shared: true, adapter: 'ssh' },
+          tools: {
+            upload: { enabled: true, fileStaging: { enabled: true, inputParams: ['localPath'] } },
+            download: { enabled: true, fileStaging: { enabled: false, outputParams: ['dest'] } },
+          },
+        },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([
+        { id: 'g1', name: 'G', servers: [{ name: 'sftp', tools: 'all' }] },
+      ]);
+
+      const template = await exportTemplate({ name: 'Test' });
+      const config = template.servers['sftp'];
+
+      // fileStaging names params; it is not trust, so it travels with the template.
+      expect(config.tools?.upload.fileStaging).toEqual({
+        enabled: true,
+        inputParams: ['localPath'],
+      });
+      // A disabled tool keeps its declared params too (R33).
+      expect(config.tools?.download.fileStaging).toEqual({
+        enabled: false,
+        outputParams: ['dest'],
+      });
+      // The adapter is needed to revalidate an enabled staged tool on import,
+      // but `shared` is a trust grant and must never leave the deployment.
+      expect(config.staging).toEqual({ adapter: 'ssh' });
+    });
   });
 
   describe('exportGroupTemplate', () => {
@@ -400,7 +612,7 @@ describe('templateService', () => {
       expect(result.serversCreated).toBe(1);
       expect(result.groupsCreated).toBe(1);
       expect(mockAddServer).toHaveBeenCalledWith('server1', expect.objectContaining({ command: 'npx' }));
-      expect(mockCreateGroup).toHaveBeenCalledWith('Group A', undefined, [{ name: 'server1', tools: 'all' }], 'admin');
+      expect(mockCreateGroup).toHaveBeenCalledWith('Group A', undefined, [{ name: 'server1', tools: 'all' }], 'admin', { skillsDelivery: undefined });
     });
 
     it('should import prompt and resource selections for group server configs', async () => {
@@ -446,6 +658,7 @@ describe('templateService', () => {
           },
         ],
         'admin',
+        { skillsDelivery: undefined },
       );
     });
 
@@ -499,7 +712,7 @@ describe('templateService', () => {
       expect(result.requiredEnvVars).toContain('API_KEY');
     });
 
-    it('should import expanded template server fields', async () => {
+    it('should import expanded fields while stripping fields for other transports', async () => {
       mockServerDao.findAll.mockResolvedValue([]);
       mockGroupDao.findByName.mockResolvedValue(null);
       mockAddServer.mockResolvedValue(undefined);
@@ -543,19 +756,202 @@ describe('templateService', () => {
       expect(mockAddServer).toHaveBeenCalledWith(
         's1',
         expect.objectContaining({
-          enableKeepAlive: true,
-          keepAliveInterval: 30000,
+          enableKeepAlive: undefined,
+          keepAliveInterval: undefined,
           proxy: expect.objectContaining({
             host: 'proxy.local',
             password: '${PROXY_PASSWORD}',
           }),
-          oauth: expect.objectContaining({
-            clientId: 'client-id',
-            clientSecret: '${OAUTH_CLIENT_SECRET}',
-          }),
+          oauth: undefined,
           openapi: expect.objectContaining({
             schema: expect.objectContaining({ openapi: '3.1.0' }),
           }),
+        }),
+      );
+    });
+
+    it('imports per-tool fileStaging and the staging adapter (R46)', async () => {
+      mockServerDao.findAll.mockResolvedValue([]);
+      mockGroupDao.findByName.mockResolvedValue(null);
+      mockAddServer.mockResolvedValue(undefined);
+
+      const result = await importTemplate(
+        {
+          version: '1.0',
+          name: 'Staging',
+          createdAt: new Date().toISOString(),
+          servers: {
+            sftp: {
+              type: 'stdio',
+              command: 'npx',
+              args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+              staging: { adapter: 'ssh' },
+              tools: {
+                upload: {
+                  enabled: true,
+                  fileStaging: { enabled: true, inputParams: ['localPath'] },
+                },
+              },
+            },
+          },
+          groups: [],
+          requiredEnvVars: [],
+        },
+        'admin',
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.details).toContainEqual({
+        type: 'server',
+        name: 'sftp',
+        action: 'created',
+      });
+      const imported = mockAddServer.mock.calls[0][1];
+      expect(imported.tools.upload.fileStaging).toEqual({
+        enabled: true,
+        inputParams: ['localPath'],
+      });
+      expect(imported.staging).toEqual({ adapter: 'ssh' });
+    });
+
+    it('keeps per-user credential slots on template export and import', async () => {
+      const servers = [
+        {
+          name: 'args-slot',
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', 'example-mcp', '--token', '{{args.token}}'],
+          credentialTemplate: [{ target: 'args', name: 'token', label: 'Example token' }],
+        },
+        {
+          name: 'url-slot',
+          type: 'streamable-http',
+          url: 'https://{{url.region}}.example.com/mcp',
+          credentialTemplate: [
+            { target: 'url', name: 'region', allowed: ['eu', 'us'] },
+            { target: 'headers', name: 'Authorization', prefix: 'Bearer ' },
+          ],
+        },
+        { name: 'no-slots', command: 'npx', credentialTemplate: [] },
+      ];
+      mockServerDao.findAll.mockResolvedValue(servers);
+      mockGroupDao.findAll.mockResolvedValue([
+        { id: 'g1', name: 'Group', servers: servers.map(({ name }) => ({ name, tools: 'all' })) },
+      ]);
+
+      const template = await exportTemplate({ name: 'Test' });
+
+      expect(template.servers['args-slot'].credentialTemplate).toEqual(
+        servers[0].credentialTemplate,
+      );
+      expect(template.servers['url-slot'].credentialTemplate).toEqual(
+        servers[1].credentialTemplate,
+      );
+      expect(template.servers['no-slots']).not.toHaveProperty('credentialTemplate');
+
+      mockServerDao.findAll.mockResolvedValue([]);
+      mockGroupDao.findByName.mockResolvedValue(null);
+      mockAddServer.mockResolvedValue({ success: true });
+      mockCreateGroup.mockResolvedValue({ id: 'new', name: 'Group' });
+
+      const result = await importTemplate(template, 'admin');
+
+      expect(result.serversCreated).toBe(3);
+      expect(mockAddServer).toHaveBeenCalledWith(
+        'args-slot',
+        expect.objectContaining({ credentialTemplate: servers[0].credentialTemplate }),
+      );
+      expect(mockAddServer).toHaveBeenCalledWith(
+        'url-slot',
+        expect.objectContaining({ credentialTemplate: servers[1].credentialTemplate }),
+      );
+    });
+
+    it('keeps session, on-demand and OAuth revocation settings in exported templates', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        {
+          name: 'stdio-server',
+          command: 'npx',
+          perSessionClient: true,
+          startOnDemand: true,
+          idleTimeoutMs: 60000,
+        },
+        {
+          name: 'openapi-server',
+          type: 'openapi',
+          openapi: { url: 'https://api.example.com/openapi.json', cookieSession: true },
+        },
+        {
+          name: 'oauth-server',
+          url: 'https://mcp.example.com/mcp',
+          oauth: {
+            clientId: 'client',
+            redirectUri: 'https://hub.example.com/oauth/callback',
+            revocationEndpoint: 'https://auth.example.com/revoke',
+          },
+        },
+        { name: 'plain', command: 'node' },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([
+        { id: 'g1', name: 'Group', servers: ['stdio-server', 'openapi-server', 'oauth-server', 'plain'] },
+      ]);
+
+      const { servers } = await exportTemplate({ name: 'Test' });
+
+      expect(servers['stdio-server']).toMatchObject({
+        perSessionClient: true,
+        startOnDemand: true,
+        idleTimeoutMs: 60000,
+      });
+      expect(servers['openapi-server'].openapi).toMatchObject({ cookieSession: true });
+      // The redirect URI is the address of the exporting hub, so it stays behind.
+      expect(servers['oauth-server'].oauth).toEqual({
+        clientId: 'client',
+        revocationEndpoint: 'https://auth.example.com/revoke',
+      });
+      expect(servers['plain']).toEqual({ command: 'node' });
+    });
+
+    it('preserves per-tool tags on template export and import', async () => {
+      mockServerDao.findAll.mockResolvedValue([
+        {
+          name: 'erp',
+          type: 'stdio',
+          command: 'node',
+          args: ['erp.js'],
+          tags: ['enterprise'],
+          tools: {
+            read_order: {
+              enabled: true,
+              tags: ['sales', 'readonly'],
+            },
+          },
+        },
+      ]);
+      mockGroupDao.findAll.mockResolvedValue([
+        { id: 'g1', name: 'G', servers: [{ name: 'erp', tools: 'all' }] },
+      ]);
+
+      const exported = await exportTemplate({ name: 'ERP' });
+      expect(exported.servers.erp.tags).toEqual(['enterprise']);
+      expect(exported.servers.erp.tools?.read_order.tags).toEqual(['sales', 'readonly']);
+
+      mockServerDao.findAll.mockResolvedValue([]);
+      mockGroupDao.findByName.mockResolvedValue(null);
+      mockAddServer.mockResolvedValue(undefined);
+
+      const imported = await importTemplate(exported, 'admin');
+      expect(imported.success).toBe(true);
+      expect(mockAddServer).toHaveBeenCalledWith(
+        'erp',
+        expect.objectContaining({
+          tags: ['enterprise'],
+          tools: {
+            read_order: {
+              enabled: true,
+              tags: ['sales', 'readonly'],
+            },
+          },
         }),
       );
     });

@@ -1,7 +1,63 @@
+import {
+  applyStoredMetadataDocumentMarker,
+  normalizeServerConfigForPersistence,
+} from '../../src/utils/serverConfigPersistence.js';
 import type { ServerFormData } from '../../frontend/src/types';
 import { buildServerPayload } from '../../frontend/src/utils/serverFormPayload';
 
 describe('buildServerPayload', () => {
+  it('preserves a shared grant issuer on edit through trusted stored state alone', () => {
+    const oauth = {
+      clientId: 'client', accessToken: 'access', refreshToken: 'refresh',
+      tokenIssuer: 'https://issuer.example',
+    };
+    const stored = { type: 'streamable-http' as const, url: 'https://example.com/mcp', oauth };
+    const { config } = buildServerPayload({
+      formData: {
+        name: 'remote', url: stored.url, command: '', arguments: '', env: [], headers: [],
+        description: 'updated', oauth: { ...oauth, identityMode: 'shared', scopes: '' },
+      },
+      serverType: stored.type, envVars: [], headerVars: [],
+    });
+    expect(config.oauth).not.toHaveProperty('tokenIssuer');
+    const input = { ...config, oauth: { ...config.oauth, tokenIssuer: 'https://untrusted.example' } };
+    const normalized = normalizeServerConfigForPersistence(input);
+    expect(normalized.oauth).not.toHaveProperty('tokenIssuer');
+    expect(applyStoredMetadataDocumentMarker(normalized, stored).oauth?.tokenIssuer)
+      .toBe(oauth.tokenIssuer);
+    for (const change of [{ refreshToken: 'new' }, { accessToken: 'new' }, { clientId: 'new' }]) {
+      const edited = { ...input, oauth: { ...input.oauth, ...change } };
+      expect(applyStoredMetadataDocumentMarker(edited, stored).oauth).not.toHaveProperty('tokenIssuer');
+    }
+    expect(applyStoredMetadataDocumentMarker({ ...input, url: 'https://new.example' }, stored).oauth)
+      .not.toHaveProperty('tokenIssuer');
+  });
+
+  it('sends keep, replace and remove metadata without echoing saved values', () => {
+    const { config } = buildServerPayload({
+      formData: {
+        name: 'remote', url: 'https://example.com/mcp', command: '', arguments: '',
+        env: [], headers: [],
+      },
+      serverType: 'streamable-http',
+      envVars: [{ key: 'SECRET', value: '', retain: true }],
+      headerVars: [
+        { key: 'Accept', value: 'application/json', visible: true, retain: true },
+        { key: 'X-Empty', value: '' },
+      ],
+      originalKeys: { env: ['SECRET'], headers: ['Accept', 'X-Remove'] },
+    });
+
+    expect(config).toMatchObject({
+      env: {},
+      headers: { 'X-Empty': '' },
+      visibleValues: { headers: ['Accept'] },
+      retainValues: { env: ['SECRET'], headers: ['Accept'] },
+      removeValues: { env: [], headers: ['X-Remove'] },
+    });
+    expect(config.headers).not.toHaveProperty('Accept');
+  });
+
   it('preserves args credential targets and placeholders when editing stdio servers', () => {
     const credentialTemplate: ServerFormData['credentialTemplate'] = [
       { target: 'env', name: 'ENV_KEY' },
@@ -24,6 +80,31 @@ describe('buildServerPayload', () => {
     });
     expect(payload.config.credentialTemplate).toEqual(credentialTemplate);
     expect(payload.config.args).toEqual(['--key={{args.API_KEY}}']);
+  });
+  it('sends a header slot prefix and drops empty or inapplicable prefixes', () => {
+    const payload = buildServerPayload({
+      formData: {
+        name: 'remote',
+        url: 'https://example.com/mcp',
+        command: '',
+        arguments: '',
+        env: [],
+        headers: [],
+        credentialTemplate: [
+          { target: 'headers', name: 'Authorization', prefix: 'Bearer ' },
+          { target: 'headers', name: 'X-Key', prefix: '' },
+          { target: 'url', name: 'region', allowed: ['eu'], prefix: 'stale' },
+        ],
+      },
+      serverType: 'streamable-http',
+      envVars: [],
+      headerVars: [],
+    });
+    expect(JSON.parse(JSON.stringify(payload.config.credentialTemplate))).toEqual([
+      { target: 'headers', name: 'Authorization', prefix: 'Bearer ' },
+      { target: 'headers', name: 'X-Key' },
+      { target: 'url', name: 'region', allowed: ['eu'] },
+    ]);
   });
   it('preserves stdio argument boundaries, empty values, and literal shell syntax', () => {
     const args = [
@@ -303,6 +384,55 @@ describe('buildServerPayload', () => {
     },
   });
 
+  it.each(['shared', 'personal'] as const)(
+    'saves %s OAuth authorization parameters',
+    (identityMode) => {
+      const authorizationParams = { access_type: 'offline', prompt: 'consent' };
+      const build = (params: Record<string, string>) =>
+        buildServerPayload({
+          formData: buildSseForm({ identityMode, authorizationParams: params }),
+          serverType: 'sse',
+          envVars: [],
+          headerVars: [],
+        }).config.oauth;
+      expect(build(authorizationParams)).toMatchObject({ identityMode, authorizationParams });
+      expect(build({})).not.toHaveProperty('authorizationParams');
+    },
+  );
+
+  it('uses personal OAuth for OpenAPI calls and keeps the specification auth separate', () => {
+    const formData = buildSseForm({
+      identityMode: 'personal',
+      clientId: 'api-client',
+      clientSecret: 'api-secret',
+      authorizationEndpoint: 'https://login.example.com/authorize',
+      tokenEndpoint: 'https://login.example.com/token',
+      scopes: 'read offline_access',
+    });
+    formData.openapi = {
+      ...formData.openapi!,
+      url: 'https://api.example.com/openapi.json',
+      securityType: 'oauth2',
+      oauth2Token: 'old-shared-token',
+      specSecurityType: 'apiKey',
+      specApiKeyName: 'X-Spec-Key',
+      specApiKeyValue: 'spec-only',
+    };
+    const build = () => buildServerPayload({ formData, serverType: 'openapi', envVars: [], headerVars: [] });
+    expect(build().config).toMatchObject({
+      oauth: {
+        ...formData.oauth,
+        scopes: ['read', 'offline_access'],
+      },
+      openapi: { specSecurity: { type: 'apiKey', apiKey: { value: 'spec-only' } } },
+    });
+    expect(build().config.openapi?.security).toBeUndefined();
+
+    formData.oauth!.identityMode = 'shared';
+    expect(build().config.oauth).toBeUndefined();
+    expect(build().config.openapi?.security?.oauth2?.token).toBe('old-shared-token');
+  });
+
   it('preserves a full dynamicRegistration sub-object verbatim (deep equal)', () => {
     const payload = buildServerPayload({
       formData: buildSseForm({
@@ -385,6 +515,24 @@ describe('buildServerPayload', () => {
     });
     expect(payload.config.oauth).not.toHaveProperty('dynamicRegistration');
     expect(payload.config.oauth).not.toHaveProperty('revocationEndpoint');
+  });
+
+  it('round-trips explicit authorization server metadata through a form save', () => {
+    const authorizationServerMetadata = {
+      issuer: 'https://as.example.com',
+      authorization_endpoint: 'https://as.example.com/authorize',
+      token_endpoint: 'https://as.example.com/token',
+      response_types_supported: ['code'],
+    };
+    const payload = buildServerPayload({
+      formData: buildSseForm({ authorizationServerMetadata,
+        authorizationRelay: { allowedRedirectOrigins: ['https://login.example.com'] } }),
+      serverType: 'sse',
+      envVars: [],
+      headerVars: [],
+    });
+    expect(payload.config.oauth?.authorizationServerMetadata).toEqual(authorizationServerMetadata);
+    expect(payload.config.oauth?.authorizationRelay).toEqual({ allowedRedirectOrigins: ['https://login.example.com'] });
   });
 
   it('preserves revocationEndpoint, redirectUri and dynamicRegistration together (deep equal)', () => {
@@ -473,4 +621,280 @@ it.each([undefined, false, true])('round-trips HTTP OAuth exception=%s from the 
     headerVars: [],
   });
   expect(payload.config.oauth?.allowInsecureTokenEndpoint).toBe(value);
+});
+
+it('emits oauth.enabled=false and omits other OAuth fields when OAuth is disabled (#1971)', () => {
+  const disabledPayload = buildServerPayload({
+    formData: {
+      name: 'tdarr',
+      url: 'http://tdarr.example.com:8265/api/v2/mcp',
+      command: '',
+      arguments: '',
+      env: [],
+      headers: [],
+      oauth: { enabled: false, identityMode: 'shared', clientId: 'stale' },
+    },
+    serverType: 'streamable-http',
+    envVars: [],
+    headerVars: [{ key: 'x-api-key', value: 'secret' }],
+  });
+  expect(disabledPayload.config.oauth).toEqual({ enabled: false });
+
+  const defaultPayload = buildServerPayload({
+    formData: {
+      name: 'notion',
+      url: 'https://mcp.notion.com/mcp',
+      command: '',
+      arguments: '',
+      env: [],
+      headers: [],
+      oauth: { identityMode: 'shared' },
+    },
+    serverType: 'streamable-http',
+    envVars: [],
+    headerVars: [],
+  });
+  expect(defaultPayload.config.oauth?.enabled).toBeUndefined();
+
+  const openApiPayload = buildServerPayload({
+    formData: {
+      name: 'petstore',
+      url: '',
+      command: '',
+      arguments: '',
+      env: [],
+      headers: [],
+      openapi: { url: 'https://api.example.com/openapi.json', version: '3.1.0' },
+      oauth: { enabled: false, identityMode: 'personal', clientId: 'openapi-client' },
+    },
+    serverType: 'openapi',
+    envVars: [],
+    headerVars: [],
+  });
+  expect(openApiPayload.config.oauth).toMatchObject({
+    identityMode: 'personal',
+    clientId: 'openapi-client',
+  });
+  expect(openApiPayload.config.oauth?.enabled).toBeUndefined();
+});
+
+test('preserves personal OAuth mode in an HTTP server form payload', () => {
+  const result = buildServerPayload({
+    formData: { name: 'gitlab', url: 'https://gitlab.example/mcp', command: '', arguments: '', args: [], env: [], headers: [], oauth: { identityMode: 'personal', clientId: 'client', scopes: 'mcp' } },
+    serverType: 'streamable-http', envVars: [], headerVars: [],
+  });
+  expect(result.config.oauth).toMatchObject({ identityMode: 'personal', clientId: 'client', scopes: ['mcp'] });
+});
+
+test('switching a shared OAuth server to personal mode removes shared tokens from the form payload', () => {
+  const result = buildServerPayload({ formData: { name: 'gitlab', url: 'https://gitlab.example/mcp', command: '', arguments: '', args: [], env: [], headers: [], oauth: { identityMode: 'personal', accessToken: 'old-shared', refreshToken: 'old-refresh' } }, serverType: 'streamable-http', envVars: [], headerVars: [] });
+  expect(result.config.oauth).toEqual({ identityMode: 'personal' });
+});
+
+it('preserves explicit Skills settings only for Streamable HTTP', () => {
+  const input = {
+    formData: {
+      name: 'remote',
+      url: 'https://example.org/mcp',
+      command: '',
+      arguments: '',
+      env: [],
+      headers: [],
+      proxySkills: true,
+    },
+    envVars: [],
+    headerVars: [],
+  };
+  expect(buildServerPayload({ ...input, serverType: 'streamable-http' }).config.proxySkills).toBe(
+    true,
+  );
+  expect(buildServerPayload({ ...input, serverType: 'stdio' }).config.proxySkills).toBeUndefined();
+  input.formData.proxySkills = false;
+  expect(buildServerPayload({ ...input, serverType: 'streamable-http' }).config.proxySkills).toBe(
+    false,
+  );
+  const formData = { ...input.formData, proxySkills: undefined };
+  expect(
+    buildServerPayload({ ...input, formData, serverType: 'streamable-http' }).config.proxySkills,
+  ).toBeUndefined();
+});
+
+describe('upstream protocol config in dashboard payloads', () => {
+  it.each(['auto', 'legacy'] as const)(
+    'preserves %s when editing or duplicating HTTP servers',
+    (mode) => {
+      const input = {
+        formData: {
+          name: 'remote',
+          url: 'https://example.com/mcp',
+          command: '',
+          arguments: '',
+          env: [],
+          headers: [],
+          protocolNegotiation: mode,
+        },
+        envVars: [],
+        headerVars: [],
+      };
+      expect(
+        buildServerPayload({ ...input, serverType: 'streamable-http' }).config.protocolNegotiation,
+      ).toBe(mode);
+      expect(
+        buildServerPayload({ ...input, serverType: 'stdio' }).config.protocolNegotiation,
+      ).toBeUndefined();
+    },
+  );
+});
+
+
+it('preserves normalized user-group sharing in server saves', () => {
+  const payload = buildServerPayload({
+    formData: {
+      name: 'shared',
+      url: '',
+      command: 'node',
+      arguments: '',
+      env: [],
+      headers: [],
+      visibility: 'group',
+      sharedWithUserGroups: [' readers ', 'readers'],
+    } as ServerFormData,
+    serverType: 'stdio',
+    envVars: [],
+    headerVars: [],
+  });
+  expect(payload.config).toMatchObject({ sharedWithUserGroups: ['readers'] });
+});
+
+test('preserves shared OAuth expiry when saving the form', () => {
+  const payload = buildServerPayload({
+    formData: {
+      name: 'remote', url: 'https://example.com/mcp', command: '', arguments: '',
+      env: [], headers: [], oauth: { accessToken: 'opaque', accessTokenExpiresAt: 12345 },
+    },
+    serverType: 'streamable-http',
+    envVars: [],
+    headerVars: [],
+  });
+  expect(payload.config.oauth?.accessTokenExpiresAt).toBe(12345);
+});
+
+test('round-trips stored tools and staging so an edit cannot silently drop them (#1056 R53)', () => {
+  const tools = {
+    upload: {
+      enabled: true,
+      description: 'Upload',
+      hiddenParams: ['note'],
+      fileStaging: { enabled: true, inputParams: ['localPath'] },
+    },
+    download: { enabled: false, fileStaging: { enabled: false, outputParams: ['dest'] } },
+  };
+  const staging = { shared: true, adapter: 'ssh' as const };
+  const payload = buildServerPayload({
+    formData: {
+      name: 'sftp',
+      url: '',
+      command: 'npx',
+      arguments: '',
+      env: [],
+      headers: [],
+      tools,
+      staging,
+    },
+    serverType: 'stdio',
+    envVars: [],
+    headerVars: [],
+  });
+
+  expect(payload.config.tools).toEqual(tools);
+  expect(payload.config.staging).toEqual(staging);
+});
+
+test('omits staging when serverType is not stdio', () => {
+  const payload = buildServerPayload({
+    formData: {
+      name: 'remote-http',
+      url: 'https://example.com/mcp',
+      command: '',
+      arguments: '',
+      env: [],
+      headers: [],
+      staging: { adapter: 'ssh', shared: true },
+    },
+    serverType: 'streamable-http',
+    envVars: [],
+    headerVars: [],
+  });
+
+  expect(payload.config.staging).toBeUndefined();
+});
+
+describe('buildServerPayload metadata links (#1495)', () => {
+  const formData = {
+    name: 'mongo',
+    url: '',
+    command: 'npx',
+    arguments: '',
+    args: ['-y', 'mongo-mcp'],
+    env: [],
+    headers: [],
+  } as ServerFormData;
+
+  it('sends trimmed repository and documentation links', () => {
+    const payload = buildServerPayload({
+      formData: {
+        ...formData,
+        repositoryUrl: '  https://github.com/owner/repo  ',
+        documentationUrl: 'https://docs.example.com',
+      },
+      serverType: 'stdio',
+      envVars: [],
+      headerVars: [],
+    });
+
+    expect(payload.config.repositoryUrl).toBe('https://github.com/owner/repo');
+    expect(payload.config.documentationUrl).toBe('https://docs.example.com');
+  });
+
+  it('clears links that were removed in the form', () => {
+    const payload = buildServerPayload({
+      formData: { ...formData, repositoryUrl: '', documentationUrl: '   ' },
+      serverType: 'stdio',
+      envVars: [],
+      headerVars: [],
+    });
+
+    expect(payload.config.repositoryUrl).toBeUndefined();
+    expect(payload.config.documentationUrl).toBeUndefined();
+  });
+});
+
+describe('buildServerPayload tags (#1506)', () => {
+  it('sends normalized tags and an empty list when tags were cleared', () => {
+    const formData = {
+      name: 'mongo',
+      url: '',
+      command: 'npx',
+      arguments: '',
+      args: ['-y', 'mongodb-mcp-server'],
+      env: [],
+      headers: [],
+    };
+
+    const tagged = buildServerPayload({
+      formData: { ...formData, tags: [' db ', 'DB', 'test'] },
+      serverType: 'stdio',
+      envVars: [],
+      headerVars: [],
+    });
+    const cleared = buildServerPayload({
+      formData: { ...formData, tags: [] },
+      serverType: 'stdio',
+      envVars: [],
+      headerVars: [],
+    });
+
+    expect(tagged.config.tags).toEqual(['db', 'test']);
+    expect(cleared.config.tags).toEqual([]);
+  });
 });

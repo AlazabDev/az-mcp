@@ -1,15 +1,14 @@
+import { resolveJwtUser } from '../utils/userSession.js';
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import defaultConfig from '../config/index.js';
-import { JWT_SECRET } from '../config/jwt.js';
-import { getToken } from '../models/OAuth.js';
-import { isOAuthServerEnabled } from '../services/oauthServerService.js';
 import { getBearerKeyDao, getSystemConfigDao } from '../dao/index.js';
 import { BearerKey, SystemConfig } from '../types/index.js';
 import { getBetterAuthRuntimeConfig } from '../services/betterAuthConfig.js';
 import { authenticateForwardAuthToken } from '../services/forwardAuthService.js';
-import { safeCompare } from '../utils/safeCompare.js';
-import { getBearerTokenFromHeaders } from '../utils/bearerAuth.js';
+import { bearerKeyMatches } from '../utils/bearerKeyToken.js';
+import { isBearerKeyExpired } from '../utils/bearerKeyExpiry.js';
+import { scheduleBearerKeyUsage } from '../utils/bearerKeyUsage.js';
+import { getBearerTokenFromHeaders, getForwardAuthTokenFromHeaders } from '../utils/bearerAuth.js';
 import { logger } from '../utils/logger.js';
 
 const isTestEnv =
@@ -36,9 +35,9 @@ const validateBearerAuth = async (
   }
 
   const bearerKeyDao = getBearerKeyDao();
-  const enabledKeys = await bearerKeyDao.findEnabled();
+  const enabledKeys = (await bearerKeyDao.findEnabled()).filter((key) => !isBearerKeyExpired(key));
 
-  // If there are no enabled keys, bearer auth via static keys is disabled
+  // If there are no active (enabled and unexpired) keys, bearer auth via static keys is disabled
   if (enabledKeys.length === 0) {
     return null;
   }
@@ -49,7 +48,7 @@ const validateBearerAuth = async (
   }
 
   const matchingKey: BearerKey | undefined = enabledKeys.find((key) =>
-    safeCompare(key.token, token),
+    bearerKeyMatches(key, token),
   );
   if (!matchingKey) {
     logger.warn('Bearer auth failed: token did not match any configured bearer key');
@@ -66,6 +65,8 @@ const validateBearerAuth = async (
     return null;
   }
 
+  scheduleBearerKeyUsage(matchingKey.id);
+
   logger.log(
     `Bearer auth succeeded with key id=${matchingKey.id}, name=${matchingKey.name}, accessType=${matchingKey.accessType}`,
   );
@@ -79,8 +80,9 @@ const checkReadonly = (req: Request): boolean => {
     return true;
   }
 
+  // req.path is relative to the `${basePath}/api` mount, so it never carries the base path.
   for (const path of readonlyAllowPaths) {
-    if (req.path.startsWith(defaultConfig.basePath + path)) {
+    if (req.path.startsWith(path)) {
       return true;
     }
   }
@@ -124,7 +126,7 @@ export const auth = async (req: Request, res: Response, next: NextFunction): Pro
   // Forward auth runs first: a JWT from the configured issuer either
   // authenticates here or is rejected, and never falls back to other methods.
   const forwardAuthResult = await authenticateForwardAuthToken(
-    getBearerTokenFromHeaders(req.headers, systemConfig),
+    getForwardAuthTokenFromHeaders(req.headers, systemConfig),
     systemConfig,
   );
   if (forwardAuthResult.status === 'rejected') {
@@ -133,10 +135,17 @@ export const auth = async (req: Request, res: Response, next: NextFunction): Pro
   }
   if (forwardAuthResult.status === 'authenticated') {
     (req as any).user = {
+      ...(forwardAuthResult.user.id ? { id: forwardAuthResult.user.id } : {}),
       username: forwardAuthResult.user.username,
       isAdmin: forwardAuthResult.user.isAdmin || false,
+      ...(forwardAuthResult.user.allowStdioInstall ? { allowStdioInstall: true } : {}),
+      userGroups: forwardAuthResult.user.userGroups,
     };
+    (req as any).authVia = 'forward-auth';
     (req as any).forwardAuthUser = forwardAuthResult.user;
+    if (forwardAuthResult.actor) {
+      (req as any).verifiedActor = forwardAuthResult.actor;
+    }
     next();
     return;
   }
@@ -156,30 +165,10 @@ export const auth = async (req: Request, res: Response, next: NextFunction): Pro
       isAdmin: true,
       credentialEligible: false,
     };
+    (req as any).authVia = 'bearer';
     (req as any).bearerKey = matchingBearerKey;
     next();
     return;
-  }
-
-  // Check for OAuth access token in the configured bearer auth header
-  const accessToken = getBearerTokenFromHeaders(req.headers, systemConfig);
-  if (accessToken && isOAuthServerEnabled()) {
-    const oauthToken = await getToken(accessToken);
-
-    if (oauthToken && oauthToken.accessToken === accessToken) {
-      // Valid OAuth token - look up user to get admin status
-      const { findUserByUsername } = await import('../models/User.js');
-      const user = await findUserByUsername(oauthToken.username);
-
-      // Set user context with proper admin status
-      (req as any).user = {
-        username: oauthToken.username,
-        isAdmin: user?.isAdmin || false,
-      };
-      (req as any).oauthToken = oauthToken;
-      next();
-      return;
-    }
   }
 
   const betterAuthConfig = await getBetterAuthRuntimeConfig(systemConfig);
@@ -187,9 +176,13 @@ export const auth = async (req: Request, res: Response, next: NextFunction): Pro
     const betterAuthUser = await resolveBetterAuthUserSafe(req);
     if (betterAuthUser) {
       (req as any).user = {
+        ...(betterAuthUser.id ? { id: betterAuthUser.id } : {}),
         username: betterAuthUser.username,
         isAdmin: betterAuthUser.isAdmin || false,
+        ...(betterAuthUser.allowStdioInstall ? { allowStdioInstall: true } : {}),
+        userGroups: betterAuthUser.userGroups,
       };
+      (req as any).authVia = 'sso';
       next();
       return;
     }
@@ -202,6 +195,7 @@ export const auth = async (req: Request, res: Response, next: NextFunction): Pro
 
   if (!token && routingConfig.skipAuth && isDashboardApiRequest(req)) {
     (req as any).user = createSkipAuthUser();
+    (req as any).authVia = 'skip-auth';
     next();
     return;
   }
@@ -214,10 +208,19 @@ export const auth = async (req: Request, res: Response, next: NextFunction): Pro
 
   // Verify JWT token
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-
-    // Add user from payload to request
-    (req as any).user = (decoded as any).user;
+    const user = await resolveJwtUser(token);
+    if (!user) {
+      res.status(401).json({ success: false, message: 'Token is not valid' });
+      return;
+    }
+    (req as any).user = {
+      ...(user.id ? { id: user.id } : {}),
+      username: user.username,
+      isAdmin: user.isAdmin || false,
+      ...(user.allowStdioInstall ? { allowStdioInstall: true } : {}),
+      userGroups: user.userGroups,
+    };
+    (req as any).authVia = 'jwt';
     next();
   } catch (error) {
     res.status(401).json({ success: false, message: 'Token is not valid' });

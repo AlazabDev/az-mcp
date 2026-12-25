@@ -54,15 +54,14 @@ describe('oauthServerController postAuthorize redirect_uri validation', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
-    (findOAuthClientIncludingCimd as jest.Mock).mockImplementation(
-      (clientId: string) =>
-        clientId === 'trusted-client'
-          ? Promise.resolve({
-              clientId: 'trusted-client',
-              name: 'Trusted Client',
-              redirectUris: ['https://trusted.example.com/callback'],
-            })
-          : Promise.resolve(undefined),
+    (findOAuthClientIncludingCimd as jest.Mock).mockImplementation((clientId: string) =>
+      clientId === 'trusted-client'
+        ? Promise.resolve({
+            clientId: 'trusted-client',
+            name: 'Trusted Client',
+            redirectUris: ['https://trusted.example.com/callback'],
+          })
+        : Promise.resolve(undefined),
     );
 
     (getSystemConfigDao as jest.Mock).mockReturnValue({
@@ -130,6 +129,7 @@ describe('oauthServerController postAuthorize redirect_uri validation', () => {
         client_id: 'trusted-client',
         redirect_uri: 'https://trusted.example.com/callback',
         state: 'state-123',
+        resource: 'https://hub.example.com/mcp',
       },
     });
     const res = createResponse();
@@ -139,6 +139,35 @@ describe('oauthServerController postAuthorize redirect_uri validation', () => {
     expect(res.redirect).toHaveBeenCalledWith(
       'https://trusted.example.com/callback?code=code-abc&iss=https%3A%2F%2Fhub.example.com&state=state-123',
     );
+  });
+
+  it('ignores forwarded authority in authorization callbacks without a configured URL', async () => {
+    const originalBaseUrl = process.env.INSTALL_BASE_URL;
+    delete process.env.INSTALL_BASE_URL;
+    try {
+      (getSystemConfigDao as jest.Mock).mockReturnValue({ get: async () => ({}) });
+      const req = createRequest({
+        headers: {
+          host: 'mcphub:3000',
+          'x-forwarded-host': 'public.example',
+          'x-forwarded-proto': 'https',
+        },
+        body: {
+          allow: 'false',
+          client_id: 'trusted-client',
+          redirect_uri: 'https://trusted.example.com/callback',
+          state: 'state-123',
+        },
+      });
+      const res = createResponse();
+      await postAuthorize(req as any, res as any);
+      expect(res.redirect).toHaveBeenCalledWith(
+        'https://trusted.example.com/callback?error=access_denied&iss=https%3A%2F%2Fmcphub%3A3000&state=state-123',
+      );
+    } finally {
+      if (originalBaseUrl === undefined) delete process.env.INSTALL_BASE_URL;
+      else process.env.INSTALL_BASE_URL = originalBaseUrl;
+    }
   });
 
   it('adds RFC 9207 iss to OAuth error redirects', async () => {
@@ -160,6 +189,7 @@ describe('oauthServerController postAuthorize redirect_uri validation', () => {
         client_id: 'trusted-client',
         redirect_uri: 'https://trusted.example.com/callback',
         state: 'state-123',
+        resource: 'https://hub.example.com/mcp',
       },
     });
     const res = createResponse();
@@ -226,5 +256,55 @@ describe('oauthServerController postAuthorize redirect_uri validation', () => {
       error_description: 'Invalid redirect_uri',
     });
     expect(res.redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['relative path', '/mcp'],
+    ['fragment-bearing URI', 'https://trusted.example.com/mcp#fragment'],
+  ])('rejects a %s resource in the consent POST', async (_label, resource) => {
+    const authorize = jest.fn();
+    (getOAuthServer as jest.Mock).mockReturnValue({ authorize });
+
+    const req = createRequest({
+      user: { username: 'alice' },
+      body: {
+        allow: 'true',
+        client_id: 'trusted-client',
+        redirect_uri: 'https://trusted.example.com/callback',
+        state: 'state-123',
+        resource,
+      },
+    });
+    const res = createResponse();
+
+    await postAuthorize(req as any, res as any);
+
+    expect(authorize).not.toHaveBeenCalled();
+    expect(res.redirect).toHaveBeenCalledWith(expect.stringContaining('error=invalid_target'));
+  });
+
+  it('rejects a consent decision without a resource and never mints a code', async () => {
+    // P2 regression: a resource-less authorization would produce a token that is
+    // unusable on every protected MCP route, so it must fail closed here too.
+    const authorize = jest.fn();
+    (getOAuthServer as jest.Mock).mockReturnValue({ authorize });
+
+    const req = createRequest({
+      user: { username: 'alice' },
+      body: {
+        allow: 'true',
+        client_id: 'trusted-client',
+        redirect_uri: 'https://trusted.example.com/callback',
+        state: 'state-123',
+      },
+    });
+    const res = createResponse();
+
+    await postAuthorize(req as any, res as any);
+
+    expect(authorize).not.toHaveBeenCalled();
+    expect(res.redirect).toHaveBeenCalledWith(
+      'https://trusted.example.com/callback?error=invalid_request&error_description=Missing+resource&iss=https%3A%2F%2Fhub.example.com&state=state-123',
+    );
   });
 });
