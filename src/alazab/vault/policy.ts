@@ -1,4 +1,7 @@
 import { isIP } from 'node:net';
+import { AlazabError as VaultError } from '../errors.js';
+
+export { VaultError };
 
 /** Where the hub places a secret on an outbound request. The AI client never chooses this. */
 export type SecretPlacement =
@@ -15,17 +18,6 @@ export interface SecretScope {
   access: 'read' | 'write';
   /** Whether hub servers may reference the secret as ${VAULT_NAME}. */
   allowInServers: boolean;
-}
-
-/** A failure whose message is safe to show to the dashboard or an AI client. */
-export class VaultError extends Error {
-  constructor(
-    message: string,
-    readonly status = 400,
-  ) {
-    super(message);
-    this.name = 'VaultError';
-  }
 }
 
 export const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,62}$/;

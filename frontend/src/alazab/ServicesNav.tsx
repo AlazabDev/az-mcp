@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { NavLink } from 'react-router-dom';
+import { NavLink, useLocation } from 'react-router-dom';
 import { ChevronDown, FolderKanban, Search } from 'lucide-react';
 import { alazabServices } from '@/data/alazabServices';
 
@@ -13,7 +13,9 @@ interface ServicesNavProps {
 const ServicesNav: React.FC<ServicesNavProps> = ({ compact, onNavigate }) => {
   const { t } = useTranslation();
   const [search, setSearch] = useState('');
-  const [expanded, setExpanded] = useState(true);
+  const inService = useLocation().pathname.startsWith('/integrations/');
+  // The list is long, so it stays closed until it is needed.
+  const [expanded, setExpanded] = useState(inService);
   if (compact) return null;
 
   const query = search.trim().toLowerCase();

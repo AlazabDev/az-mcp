@@ -238,13 +238,16 @@ import {
 import { auth } from '../middlewares/auth.js';
 import { getLocalMcpDirectories } from '../controllers/localMcpDirectoryController.js';
 import { getChatProviders, multiAgentChat } from '../controllers/alazabChatController.js';
+import { requireAuthenticatedHub } from '../alazab/http.js';
+import { putSecret, readVault, removeSecret } from '../alazab/vault/controller.js';
 import {
-  putSecret,
-  putVaultSettings,
-  readVault,
-  removeSecret,
-  requireVaultAvailable,
-} from '../alazab/vault/controller.js';
+  postWorkItem,
+  postWorkReply,
+  putWorkAccess,
+  readWork,
+  readWorkAccess,
+  removeWorkItem,
+} from '../alazab/work/controller.js';
 import { requireAdminMiddleware } from '../utils/requireAdmin.js';
 import {
   brandingUploadMiddleware,
@@ -466,11 +469,17 @@ export const initRoutes = async (app: express.Application): Promise<void> => {
   authenticatedRouter.get('/alazab-chat/providers', getChatProviders);
   authenticatedRouter.post('/alazab-chat/respond', multiAgentChat);
   // ALAZAB vault: administrators write secrets here; no route ever returns a value.
-  const vaultAccess = [requireAdminMiddleware, requireVaultAvailable];
-  authenticatedRouter.get('/alazab-vault', ...vaultAccess, readVault);
-  authenticatedRouter.put('/alazab-vault/settings', ...vaultAccess, putVaultSettings);
-  authenticatedRouter.put('/alazab-vault/secrets/:name', ...vaultAccess, putSecret);
-  authenticatedRouter.delete('/alazab-vault/secrets/:name', ...vaultAccess, removeSecret);
+  const adminOnly = [requireAdminMiddleware, requireAuthenticatedHub];
+  authenticatedRouter.get('/alazab-vault', ...adminOnly, readVault);
+  authenticatedRouter.put('/alazab-vault/secrets/:name', ...adminOnly, putSecret);
+  authenticatedRouter.delete('/alazab-vault/secrets/:name', ...adminOnly, removeSecret);
+  // ALAZAB work center: the board shared with AI clients, and their access switch.
+  authenticatedRouter.get('/alazab-work', ...adminOnly, readWork);
+  authenticatedRouter.get('/alazab-work/access', ...adminOnly, readWorkAccess);
+  authenticatedRouter.put('/alazab-work/access', ...adminOnly, putWorkAccess);
+  authenticatedRouter.post('/alazab-work/items', ...adminOnly, postWorkItem);
+  authenticatedRouter.post('/alazab-work/items/:id/replies', ...adminOnly, postWorkReply);
+  authenticatedRouter.delete('/alazab-work/items/:id', ...adminOnly, removeWorkItem);
   authenticatedRouter.get(
     '/users/:username/credentials',
     requireManagementPermission('credential.manage'),

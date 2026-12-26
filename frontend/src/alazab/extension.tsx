@@ -1,6 +1,7 @@
 import { lazy } from 'react';
-import { Bot, KeyRound, MessagesSquare, Settings2 } from 'lucide-react';
+import { Bot, ClipboardList, KeyRound, MessagesSquare } from 'lucide-react';
 import { registerFrontendExtension } from '../extensions/registry';
+import { pagesAr, pagesEn } from './pages/locales';
 import { vaultAr, vaultEn } from './vault/locales';
 
 const isAdmin = (user: { isAdmin?: boolean } | null | undefined): boolean => Boolean(user?.isAdmin);
@@ -10,17 +11,31 @@ const isAdmin = (user: { isAdmin?: boolean } | null | undefined): boolean => Boo
 registerFrontendExtension({
   id: 'alazab',
   routes: [
-    { path: '/chat', component: lazy(() => import('../pages/AlazabChatPage')) },
-    { path: '/chat/settings', component: lazy(() => import('../pages/AlazabChatSettingsPage')) },
-    { path: '/connections/chatgpt', component: lazy(() => import('../pages/AIConnectionsPage')) },
+    {
+      path: '/work',
+      component: lazy(() => import('./work/WorkPage')),
+      canAccess: isAdmin,
+    },
+    { path: '/chat', component: lazy(() => import('./pages/ChatPage')) },
+    { path: '/chat/settings', component: lazy(() => import('./pages/ChatSettingsPage')) },
+    { path: '/connections/chatgpt', component: lazy(() => import('./pages/ConnectionsPage')) },
     {
       path: '/vault',
       component: lazy(() => import('./vault/VaultPage')),
       canAccess: isAdmin,
     },
-    { path: '/integrations/:serviceId', component: lazy(() => import('../pages/AlazabServicePage')) },
+    { path: '/integrations/:serviceId', component: lazy(() => import('./pages/ServicePage')) },
   ],
   navItems: [
+    {
+      id: 'alazab-work',
+      path: '/work',
+      labelKey: 'alazab.work.title',
+      section: 'workspace',
+      after: 'dashboard',
+      icon: ClipboardList,
+      canAccess: isAdmin,
+    },
     {
       id: 'alazab-chat',
       path: '/chat',
@@ -28,15 +43,6 @@ registerFrontendExtension({
       section: 'workspace',
       order: 1,
       icon: MessagesSquare,
-      end: true,
-    },
-    {
-      id: 'alazab-chat-settings',
-      path: '/chat/settings',
-      labelKey: 'alazab.nav.chatSettings',
-      section: 'workspace',
-      order: 2,
-      icon: Settings2,
     },
     {
       id: 'alazab-connections',
@@ -61,26 +67,26 @@ registerFrontendExtension({
       alazab: {
         nav: {
           chat: 'Multi-Agent Chat',
-          chatSettings: 'Chat Settings',
           connections: 'AI Connections',
           services: 'Alazab Services',
         },
         filterServices: 'Find service...',
         noServices: 'No matching services',
         vault: vaultEn,
+        ...pagesEn,
       },
     },
     ar: {
       alazab: {
         nav: {
           chat: 'محادثة الوكلاء',
-          chatSettings: 'إعدادات المحادثة',
-          connections: 'ربط تطبيقات الذكاء الاصطناعي',
+          connections: 'ربط الوكلاء',
           services: 'خدمات العزب',
         },
         filterServices: 'ابحث عن خدمة...',
         noServices: 'لا توجد خدمات مطابقة',
         vault: vaultAr,
+        ...pagesAr,
       },
     },
   },

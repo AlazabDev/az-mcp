@@ -1,11 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import {
   decryptCredentialValues,
   encryptCredentialValues,
 } from '../../services/credentialBindingService.js';
-import { getDataDir } from '../../utils/dataDir.js';
+import { createJsonStore } from '../jsonStore.js';
 import {
   VaultError,
   isScopeEqual,
@@ -46,52 +43,17 @@ export interface VaultUsage {
 
 interface VaultFile {
   version: 1;
-  mcpEnabled: boolean;
   entries: VaultEntry[];
   usage: VaultUsage[];
 }
 
 export type PublicVaultEntry = Omit<VaultEntry, 'encryptedValue'> & { hasValue: boolean };
 
-const vaultPath = (): string => path.join(getDataDir(), 'alazab-vault.json');
-
-const read = async (): Promise<VaultFile> => {
-  try {
-    return JSON.parse(await fs.readFile(vaultPath(), 'utf8')) as VaultFile;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { version: 1, mcpEnabled: false, entries: [], usage: [] };
-    }
-    // Never continue with an empty vault: the next write would destroy the real one.
-    throw new VaultError('The vault file cannot be read; check data/alazab-vault.json', 500);
-  }
-};
-
-const write = async (file: VaultFile): Promise<void> => {
-  const target = vaultPath();
-  const temporary = `${target}.${randomUUID()}.tmp`;
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  try {
-    await fs.writeFile(temporary, JSON.stringify(file, null, 2), { mode: 0o600, flag: 'wx' });
-    await fs.rename(temporary, target);
-  } finally {
-    await fs.rm(temporary, { force: true });
-  }
-};
-
-let queue: Promise<unknown> = Promise.resolve();
-
-/** Run read-modify-write cycles one at a time. */
-const update = <T>(change: (file: VaultFile) => Promise<T> | T): Promise<T> => {
-  const run = queue.then(async () => {
-    const file = await read();
-    const result = await change(file);
-    await write(file);
-    return result;
-  });
-  queue = run.catch(() => undefined);
-  return run;
-};
+const { read, update } = createJsonStore<VaultFile>('alazab-vault.json', () => ({
+  version: 1,
+  entries: [],
+  usage: [],
+}));
 
 const toPublic = ({ encryptedValue, ...entry }: VaultEntry): PublicVaultEntry => ({
   ...entry,
@@ -117,18 +79,10 @@ const parseExpiry = (value: unknown): string | undefined => {
 export const getVault = async () => {
   const file = await read();
   return {
-    mcpEnabled: file.mcpEnabled,
     entries: file.entries.map(toPublic),
     usage: [...file.usage].reverse(),
   };
 };
-
-export const isVaultMcpEnabled = async (): Promise<boolean> => (await read()).mcpEnabled === true;
-
-export const setVaultMcpEnabled = (enabled: boolean): Promise<void> =>
-  update((file) => {
-    file.mcpEnabled = enabled;
-  });
 
 /** Create or change an entry. Any change to where the secret may go needs the value again. */
 export const saveSecret = (input: Record<string, unknown>): Promise<PublicVaultEntry> =>

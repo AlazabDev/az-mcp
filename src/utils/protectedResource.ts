@@ -3,7 +3,7 @@ import type { SystemConfig } from '../types/index.js';
 import config from '../config/index.js';
 import { getDefaultInstallBaseUrl, resolveInstallBaseUrl } from './installBaseUrl.js';
 import { stripTrailingSlashes } from './basePath.js';
-import { VAULT_MCP_PATH } from '../alazab/vault/path.js';
+import { WORK_MCP_PATH } from '../alazab/work/path.js';
 import { ADMIN_MCP_PATH, resolveAdminMcpSettings } from '../services/adminMcp/settings.js';
 
 export const getPublicInstallBaseUrl = (
@@ -81,7 +81,7 @@ export const getProtectedResourceUrlFromMetadataRequest = (
   }
 
   const transportPath = effectivePath.slice(prefix.length);
-  if (transportPath === VAULT_MCP_PATH) return `${publicBase.origin}${effectivePath}`;
+  if (transportPath === WORK_MCP_PATH) return `${publicBase.origin}${effectivePath}`;
   if (transportPath === ADMIN_MCP_PATH) {
     // The admin MCP endpoint is its own protected resource (ADR 0007 §4),
     // advertised only while it is served.

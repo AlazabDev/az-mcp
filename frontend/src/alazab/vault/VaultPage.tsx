@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import { apiDelete, apiGet, apiPut } from '@/utils/fetchInterceptor';
+import { KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { apiDelete, apiGet } from '@/utils/fetchInterceptor';
 import SecretForm from './SecretForm';
 import type { VaultData, VaultEntry } from './types';
 
@@ -10,7 +10,6 @@ const VaultPage: React.FC = () => {
   const [data, setData] = useState<VaultData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<VaultEntry | 'new' | null>(null);
-  const [copied, setCopied] = useState(false);
 
   const load = useCallback(async () => {
     const result = await apiGet('/alazab-vault');
@@ -46,16 +45,6 @@ const VaultPage: React.FC = () => {
       : entry.expiresAt && Date.parse(entry.expiresAt) <= Date.now()
         ? 'expired'
         : 'ready';
-
-  const endpoint = `${window.location.origin}/mcp-vault`;
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(endpoint);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
-  };
 
   const pending = data?.entries.filter((entry) => entry.status === 'requested') ?? [];
   const ready = data?.entries.filter((entry) => entry.status === 'ready') ?? [];
@@ -180,37 +169,6 @@ const VaultPage: React.FC = () => {
                   ))}
                 </tbody>
               </table>
-            )}
-          </section>
-
-          <section className="hub-card hub-card-pad space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-semibold">{t('alazab.vault.mcpTitle')}</h2>
-                <p className="hub-sub">{t('alazab.vault.mcpHint')}</p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={data.mcpEnabled}
-                aria-label={t('alazab.vault.mcpTitle')}
-                className={data.mcpEnabled ? 'hub-btn primary' : 'hub-btn'}
-                onClick={() =>
-                  void run(apiPut('/alazab-vault/settings', { mcpEnabled: !data.mcpEnabled }))
-                }
-              >
-                {t(data.mcpEnabled ? 'alazab.vault.mcpOn' : 'alazab.vault.mcpOff')}
-              </button>
-            </div>
-            {data.mcpEnabled && (
-              <div className="flex flex-wrap items-center gap-2">
-                <code className="hub-tag break-all" dir="ltr">
-                  {endpoint}
-                </code>
-                <button type="button" className="hub-btn" onClick={() => void copy()}>
-                  <Copy size={14} /> {t(copied ? 'alazab.vault.copied' : 'alazab.vault.copy')}
-                </button>
-              </div>
             )}
           </section>
 

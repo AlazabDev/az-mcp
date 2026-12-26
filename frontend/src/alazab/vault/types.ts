@@ -14,7 +14,6 @@ export interface VaultEntry {
 }
 
 export interface VaultData {
-  mcpEnabled: boolean;
   entries: VaultEntry[];
   usage: {
     at: string;
