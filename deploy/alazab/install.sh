@@ -6,11 +6,17 @@ set -Eeuo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-PORT="${AZ_MCP_PORT:-3210}"
-BASE_URL="${AZ_MCP_URL:-https://mcp.alazab.com}"
-BACKUP="${AZ_MCP_BACKUP_DIR:-$HOME/az-mcp-backups}/$(date +%Y%m%d-%H%M%S)"
-SETTINGS="$ROOT/data/mcp_settings.json"
 cd "$ROOT"
+# Last value of a variable in .env (or .env.example before .env exists), without quotes.
+ENV_SOURCE=.env; [ -f .env ] || ENV_SOURCE=.env.example
+get() {
+  sed -nE "s/^(export )?$1=//p" "$ENV_SOURCE" | tail -n1 | tr -d '\r' \
+    | sed -E "s/^\"(.*)\"$/\1/; s/^'(.*)'$/\1/"
+}
+PORT="${AZ_MCP_PORT:-$(get PORT)}"; PORT="${PORT:-3210}"
+BASE_URL="${AZ_MCP_URL:-$(get INSTALL_BASE_URL)}"; BASE_URL="${BASE_URL:-https://mcp.alazab.com}"
+BACKUP="${AZ_MCP_BACKUP_DIR:-$HOME/az-mcp-backups}/$(date +%Y%m%d-%H%M%S)"
+SETTINGS="$(get MCPHUB_SETTING_PATH)"; SETTINGS="$(realpath -m "${SETTINGS:-data/mcp_settings.json}")"
 
 say() { printf '\n== %s\n' "$*"; }
 die() { printf '\nSTOP: %s\n' "$*" >&2; exit 1; }
@@ -50,9 +56,16 @@ if [ ! -f "$SETTINGS" ]; then
 fi
 
 say "Preparing .env (existing values are kept)"
-touch .env; chmod 600 .env
+[ -f .env ] || cp .env.example .env
+chmod 600 .env
+ENV_SOURCE=.env
 [ -z "$(tail -c1 .env)" ] || echo >> .env
-put() { grep -qE "^(export )?$1=" .env || printf '%s=%s\n' "$1" "$2" >> .env; }
+# An empty value counts as missing: the hub would run without a stable secret, or refuse to encrypt.
+put() {
+  [ -n "$(get "$1")" ] && return 0
+  sed -i -E "/^(export )?$1=/d" .env
+  printf '%s=%s\n' "$1" "$2" >> .env
+}
 put MCPHUB_SETTING_PATH "$SETTINGS"
 put MCPHUB_HOST 127.0.0.1
 put TRUST_PROXY 1
@@ -60,12 +73,17 @@ put INSTALL_BASE_URL "$BASE_URL"
 put AZ_MCP_DISCOVERY_ROOT "$(dirname "$ROOT")"
 put JWT_SECRET "$(openssl rand -hex 32)"
 # A new key would make already-encrypted credentials unreadable.
-if ! ls data/*.credentials.key mcp_settings.json*.key >/dev/null 2>&1; then
+if [ -f "$SETTINGS.credentials.key" ]; then
+  [ -n "$(get MCPHUB_CREDENTIAL_ENCRYPTION_KEY)" ] \
+    || sed -i -E '/^(export )?MCPHUB_CREDENTIAL_ENCRYPTION_KEY=/d' .env
+else
   put MCPHUB_CREDENTIAL_ENCRYPTION_KEY "$(openssl rand -base64 32)"
 fi
+put PORT "$PORT"
+if [ "$(get PORT)" != "$PORT" ]; then sed -i -E "s/^(export )?PORT=.*/PORT=$PORT/" .env; fi
 NEW_ADMIN=0
 if node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1]));process.exit((s.users||[]).length?1:0)' "$SETTINGS" \
-  && ! grep -qE '^(export )?(DB_URL|USE_DB=true)' .env; then
+  && [ -z "$(get DB_URL)" ]; then
   put ADMIN_PASSWORD "$(openssl rand -hex 12)"; NEW_ADMIN=1
 fi
 
@@ -82,7 +100,8 @@ for _ in $(seq 1 60); do
     pm2 save >/dev/null
     say "The hub is running on 127.0.0.1:$PORT"
     [ "$NEW_ADMIN" = 1 ] && echo "First login: user admin, password is ADMIN_PASSWORD in $ROOT/.env"
-    echo "Next: apply deploy/alazab/nginx-mcp.alazab.com.conf (see deploy/alazab/README.md)"
+    echo "Copy $ROOT/.env to a safe place now: the vault cannot be restored without it."
+    echo "Next: connect Nginx (step 2 in deploy/alazab/README.md)"
     exit 0
   fi
   sleep 1
