@@ -9,13 +9,16 @@
 ```bash
 # على سيرفر جديد فقط:
 # sudo mkdir -p /mnt/mcp && sudo chown "$USER" /mnt/mcp
-# git clone https://github.com/AlazabDev/az-mcphub.git /mnt/mcp/az-mcp
+# git clone https://github.com/AlazabDev/az-mcp.git /mnt/mcp/az-mcp
 cd /mnt/mcp/az-mcp
 bash deploy/alazab/install.sh
 ```
 
 السكربت يأخذ نسخة احتياطية من الإعدادات في `~/az-mcp-backups`، يولّد المفاتيح الناقصة في `.env`،
 يبني المشروع، ثم يشغّله على `127.0.0.1:3210`. لا يلمس Nginx ولا أي خدمة أخرى في PM2.
+
+ملف `.env.example` جاهز للإنتاج: لو `.env` غير موجود ينسخه السكربت بنفسه. لتعديل شيء قبل التشغيل:
+`cp .env.example .env && nano .env`. اترك المفاتيح السرية معلّقة (#) ليولّدها السكربت على السيرفر.
 
 لو البورت 3210 مشغول: `AZ_MCP_PORT=3220 bash deploy/alazab/install.sh`، وعدّل نفس الرقم في
 `upstream az_mcp_hub` داخل ملف Nginx.
