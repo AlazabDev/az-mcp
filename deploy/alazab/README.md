@@ -7,6 +7,9 @@
 من داخل مجلد المشروع على السيرفر، بنفس المستخدم الذي يدير PM2:
 
 ```bash
+# على سيرفر جديد فقط:
+# sudo mkdir -p /mnt/mcp && sudo chown "$USER" /mnt/mcp
+# git clone https://github.com/AlazabDev/az-mcphub.git /mnt/mcp/az-mcp
 cd /mnt/mcp/az-mcp
 bash deploy/alazab/install.sh
 ```
@@ -19,7 +22,21 @@ bash deploy/alazab/install.sh
 
 احفظ نسخة من `.env` في مكان آمن: ضياع `MCPHUB_CREDENTIAL_ENCRYPTION_KEY` يعني ضياع المفاتيح المشفّرة.
 
-## 2. Nginx
+## 2أ. Nginx على سيرفر جديد
+
+للسيرفر الذي لا يوجد عليه إعداد سابق لـ `mcp.alazab.com`. تأكد أولاً أن الأمر الأول لا يُظهر شيئاً،
+وأن الدومين يشير إلى هذا السيرفر:
+
+```bash
+sudo nginx -T 2>/dev/null | grep mcp.alazab.com
+sudo cp deploy/alazab/nginx-new-server.conf /etc/nginx/conf.d/mcp.alazab.com.conf
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d mcp.alazab.com --redirect
+```
+
+لا تسجّل الدخول قبل نجاح certbot، لأن الاتصال قبله غير مشفّر.
+
+## 2ب. Nginx على السيرفر القديم (بخدمات دفترة وSupabase وغيرها)
 
 قارن أولاً مع الملف الحي قبل الاستبدال:
 
