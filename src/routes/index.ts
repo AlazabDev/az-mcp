@@ -238,6 +238,13 @@ import {
 import { auth } from '../middlewares/auth.js';
 import { getLocalMcpDirectories } from '../controllers/localMcpDirectoryController.js';
 import { getChatProviders, multiAgentChat } from '../controllers/alazabChatController.js';
+import {
+  putSecret,
+  putVaultSettings,
+  readVault,
+  removeSecret,
+  requireVaultAvailable,
+} from '../alazab/vault/controller.js';
 import { requireAdminMiddleware } from '../utils/requireAdmin.js';
 import {
   brandingUploadMiddleware,
@@ -458,6 +465,12 @@ export const initRoutes = async (app: express.Application): Promise<void> => {
   authenticatedRouter.get('/local-mcp/directories', requireAdminMiddleware, getLocalMcpDirectories);
   authenticatedRouter.get('/alazab-chat/providers', getChatProviders);
   authenticatedRouter.post('/alazab-chat/respond', multiAgentChat);
+  // ALAZAB vault: administrators write secrets here; no route ever returns a value.
+  const vaultAccess = [requireAdminMiddleware, requireVaultAvailable];
+  authenticatedRouter.get('/alazab-vault', ...vaultAccess, readVault);
+  authenticatedRouter.put('/alazab-vault/settings', ...vaultAccess, putVaultSettings);
+  authenticatedRouter.put('/alazab-vault/secrets/:name', ...vaultAccess, putSecret);
+  authenticatedRouter.delete('/alazab-vault/secrets/:name', ...vaultAccess, removeSecret);
   authenticatedRouter.get(
     '/users/:username/credentials',
     requireManagementPermission('credential.manage'),
