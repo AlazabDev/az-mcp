@@ -198,6 +198,16 @@ describe('vault references in server configurations', () => {
     expect(await getReferencedVaultValues({ url })).toEqual({});
   });
 
+  it('allows an entry without hosts only for command servers', async () => {
+    await expect(saveSecret({ ...base, allowedHosts: [] })).rejects.toThrow(/allowed host/);
+    await saveSecret({ ...base, allowedHosts: [], allowInServers: true });
+    const env = { TOKEN: '${VAULT_GITHUB_TOKEN}' };
+    expect(await getReferencedVaultValues({ command: 'node', env })).toEqual({
+      VAULT_GITHUB_TOKEN: SECRET,
+    });
+    expect(await getReferencedVaultValues({ url, headers })).toEqual({});
+  });
+
   it('gives nothing when a displayed field mentions the vault', async () => {
     await saveSecret({ ...base, allowInServers: true });
     for (const leak of [{ description: '$VAULT_GITHUB_TOKEN' }, { url: `${url}?t=\${VAULT_GITHUB_TOKEN}` }]) {

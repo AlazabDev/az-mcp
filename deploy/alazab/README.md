@@ -100,3 +100,21 @@ git remote add upstream https://github.com/samanhappy/mcphub.git   # مرة وا
 git fetch upstream --tags && git merge <الإصدار>
 bash deploy/alazab/install.sh
 ```
+
+## Import many secrets from CSV
+
+On the vault page choose **Import CSV**, download the template, fill one row per secret, then choose the filled file.
+
+| Column | Values |
+| --- | --- |
+| `name` | `A-Z`, `0-9`, `_`; names starting with `EXAMPLE_` are skipped |
+| `value` | The secret, at least 8 characters |
+| `hosts` | Allowed hosts separated by a space; may be empty only when `use_in_servers` is `yes` |
+| `description` | Free text |
+| `access` | `read` (default) or `write` |
+| `placement` | `bearer` (default), `basic` or `header` |
+| `header_name` | Required when `placement` is `header` |
+| `use_in_servers` | `yes` or `no` (default) |
+| `expires` | `YYYY-MM-DD` or empty |
+
+In Excel, format the `value` column as Text first, otherwise long numbers are changed. Delete the file after importing.
