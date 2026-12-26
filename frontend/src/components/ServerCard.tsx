@@ -1,8 +1,11 @@
+import PersonalOAuthControls from './PersonalOAuthControls';
 import { Link } from 'react-router-dom';
 import { useState, useRef, useEffect, type CSSProperties, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ChevronRight,
+  Code2,
+  BookOpen,
   AlertCircle,
   Copy,
   CopyPlus,
@@ -17,6 +20,7 @@ import {
   Trash2,
   DownloadCloud,
   LogOut,
+  Package,
   type LucideIcon,
 } from 'lucide-react';
 import { Server, ServerCost } from '@/types';
@@ -28,13 +32,19 @@ import ResourceCard from '@/components/ui/ResourceCard';
 import DeleteDialog from '@/components/ui/DeleteDialog';
 import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import CopyClientConfigDialog from '@/components/ui/CopyClientConfigDialog';
+import { Select } from '@/components/ui/Select';
 import { toClientSnippetTarget, type ClientSnippetTarget } from '@/utils/mcpClientSnippets';
 import { copyText } from '@/utils/clipboard';
 import { Switch } from '@/components/ui/ToggleGroup';
 import { useToast } from '@/contexts/ToastContext';
-import { useSettingsData } from '@/hooks/useSettingsData';
+import { useRuntimeSettings, useSettingsActions } from '@/hooks/useSettingsData';
+import { useNewTools } from '@/hooks/useNewTools';
+import { upstreamToolName } from '@/utils/toolChanges';
 import { useAuth } from '@/contexts/AuthContext';
+import { authorizeServerOAuth } from '@/services/serverOAuthService';
 import { canManageServer } from '@/utils/serverPermissions';
+import { getServerTagList } from '@/utils/serverTags';
+import type { ServerFormTab } from '@/utils/serverFormUi';
 import {
   getServerVisibilityDisplay,
   getServerVisibilityOptions,
@@ -45,7 +55,7 @@ interface ServerCardProps {
   server: Server;
   cost?: ServerCost;
   onRemove: (serverName: string) => void;
-  onEdit: (server: Server) => void;
+  onEdit: (server: Server, initialTab?: ServerFormTab) => void;
   onDuplicate?: (server: Server) => void;
   isDuplicating?: boolean;
   onToggle?: (server: Server, enabled: boolean) => Promise<boolean>;
@@ -119,6 +129,7 @@ const transportLabel = (t: any, type?: string) => {
   if (type === 'sse') return t('server.typeSse') || 'sse';
   if (type === 'streamable-http') return t('server.typeStreamableHttp') || 'http';
   if (type === 'openapi') return t('server.typeOpenapi') || 'openapi';
+  if (type === 'graphql') return t('server.typeGraphql') || 'graphql';
   return type;
 };
 
@@ -157,8 +168,17 @@ const ServerCard = ({
 }: ServerCardProps) => {
   const { t } = useTranslation();
   const { showToast } = useToast();
-  const { exportMCPSettings, installConfig } = useSettingsData();
+  const { installConfig, nameSeparator, initialLoading } = useRuntimeSettings();
+  const { exportMCPSettings } = useSettingsActions();
   const { auth } = useAuth();
+  // Wait for the real name separator and user, or the baseline can store wrong names.
+  const { newTools, acknowledge: acknowledgeNewTools } = useNewTools(
+    server,
+    nameSeparator,
+    auth.user?.username,
+    !initialLoading && !auth.loading,
+  );
+  const newToolSet = new Set(newTools);
   const baseUrl = installConfig?.baseUrl?.replace(/\/+$/, '') || '';
 
   const [expanded, setExpanded] = useState(false);
@@ -199,10 +219,17 @@ const ServerCard = ({
   const isMcpApp = serverExposesMcpApp(server);
   const enabled = server.enabled !== false;
   const canManage = canManageServer(server, auth.user);
+  const isStdioServer =
+    server.config?.type === 'stdio' ||
+    (!server.config?.type && Boolean(server.config?.command));
+  const serverStagingAdapter = server.config?.staging?.adapter;
+  const serverHasStagingAdapter = Boolean(serverStagingAdapter);
   // Reinstall is only available for stdio servers using npx or uvx
   const supportsReinstall =
     server.config?.command === 'npx' || server.config?.command === 'uvx';
-  const supportsOAuthDisconnect = Boolean(server.oauth?.connected && onOAuthDisconnect);
+  const packageVersion = supportsReinstall ? server.packageVersion : undefined;
+  const displayedVersion = packageVersion || server.version;
+  const supportsOAuthDisconnect = Boolean(server.config?.oauth?.identityMode !== 'personal' && server.oauth?.connected && onOAuthDisconnect);
 
   const handleToggle = async (nextEnabled: boolean) => {
     if (!canManage || isToggling || !onToggle) return;
@@ -269,11 +296,10 @@ const ServerCard = ({
     }
   };
 
-  const handleVisibilityChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
-    e.stopPropagation();
+  const handleVisibilityChange = async (nextValue: string) => {
     if (!canManage || isUpdatingVisibility || !onVisibilityChange) return;
 
-    const nextVisibility = e.target.value as 'private' | 'group' | 'public';
+    const nextVisibility = nextValue as 'private' | 'group' | 'public';
     if (nextVisibility === normalizeServerVisibility(server.visibility ?? server.config?.visibility)) {
       return;
     }
@@ -317,22 +343,83 @@ const ServerCard = ({
     }
   };
 
-  const handleOAuth = (e: React.MouseEvent) => {
+  const [isAuthorizingOAuth, setIsAuthorizingOAuth] = useState(false);
+
+  const handleOAuth = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (server.oauth?.authorizationUrl) {
-      const w = 600;
-      const h = 700;
-      const left = window.screen.width / 2 - w / 2;
-      const top = window.screen.height / 2 - h / 2;
-      window.open(server.oauth.authorizationUrl, 'OAuth Authorization', `width=${w},height=${h},left=${left},top=${top}`);
-      showToast(t('status.oauthWindowOpened'), 'info');
-      // When a static clientId is configured, the provider's OAuth client is registered
-      // with its own redirect-URI allow-list, which often excludes this hub's callback and
-      // makes the provider reject the authorize request with "invalid redirect_uri". Warn the
-      // user and point them to removing clientId so MCPHub can dynamically register its own.
-      if (server.oauth.clientIdConfigured) {
-        showToast(t('status.oauthClientIdHint'), 'warning');
+    if (isAuthorizingOAuth) return;
+
+    // Open during the click gesture; browsers may block popups opened after an await.
+    const w = 600;
+    const h = 700;
+    const left = window.screen.width / 2 - w / 2;
+    const top = window.screen.height / 2 - h / 2;
+    // A new window per attempt: a shared window name would hand two cards'
+    // pending authorizations the same window, so one card's cleanup (close on
+    // failure or "connected") would close the other card's sign-in.
+    const openPopup = (url: string) =>
+      window.open(url, '_blank', `popup,width=${w},height=${h},left=${left},top=${top}`);
+
+    // The stored URL expires 10 minutes after it was generated (#1682). Managers ask the
+    // hub for one the callback will still accept; others can only use the stored link.
+    let authorizationUrl = server.oauth?.authorizationUrl;
+    let clientIdConfigured = server.oauth?.clientIdConfigured;
+    if (canManage) {
+      const popup = openPopup('about:blank');
+      if (popup) popup.opener = null;
+      setIsAuthorizingOAuth(true);
+      try {
+        const result = await authorizeServerOAuth(server.name);
+        if (!result.success || !result.data) {
+          throw new Error(result.message || t('status.oauthAuthorizeError'));
+        }
+        if (result.data.status === 'connected') {
+          popup?.close();
+          showToast(t('status.oauthAlreadyConnected'), 'success');
+          onRefresh?.();
+          return;
+        }
+        authorizationUrl = result.data.authorizationUrl;
+        clientIdConfigured = result.data.clientIdConfigured;
+        if (!authorizationUrl) {
+          throw new Error(t('status.oauthAuthorizeError'));
+        }
+        // The user may have closed the blank window while the hub prepared the link.
+        if (popup && !popup.closed) {
+          popup.location.replace(authorizationUrl);
+        } else if (!openPopup(authorizationUrl)) {
+          // Outside the click gesture the browser usually blocks this second attempt.
+          showToast(t('status.oauthPopupBlocked'), 'warning');
+          onRefresh?.();
+          return;
+        }
+        onRefresh?.();
+      } catch (error) {
+        popup?.close();
+        showToast(error instanceof Error ? error.message : t('status.oauthAuthorizeError'), 'error');
+        return;
+      } finally {
+        setIsAuthorizingOAuth(false);
       }
+    } else if (authorizationUrl) {
+      if (!openPopup(authorizationUrl)) {
+        showToast(t('status.oauthPopupBlocked'), 'warning');
+        return;
+      }
+    } else {
+      // The stored link expired (it is dropped at startup) and only someone who
+      // manages the server can start a new authorization.
+      showToast(t('status.oauthAskManager'), 'info');
+      return;
+    }
+
+    showToast(t('status.oauthWindowOpened'), 'info');
+    // When a static clientId is configured, the provider's OAuth client is registered
+    // with its own redirect-URI allow-list, which often excludes this hub's callback and
+    // makes the provider reject the authorize request with "invalid redirect_uri". Warn the
+    // user and point them to removing clientId so MCPHub can dynamically register its own.
+    if (clientIdConfigured) {
+      showToast(t('status.oauthClientIdHint'), 'warning');
     }
   };
 
@@ -389,6 +476,11 @@ const ServerCard = ({
       options?.restored ? t('tool.restoreDefaultSuccess') : t('tool.descriptionUpdateSuccess'),
       'success',
     );
+    onRefresh?.();
+  };
+
+  const handleToolTagsUpdate = () => {
+    showToast(t('tool.tagsUpdateSuccess'), 'success');
     onRefresh?.();
   };
 
@@ -452,7 +544,7 @@ const ServerCard = ({
   })();
 
   const serverEndpoint = `${baseUrl}/mcp/${server.name}`;
-  const serverOpenApiEndpoint = `${baseUrl}/api/${server.name}`;
+  const serverOpenApiEndpoint = `${baseUrl}/openapi/${encodeURIComponent(server.name)}`;
 
   const copyEndpoint = async (value: string) => {
     const ok = await copyText(value);
@@ -467,6 +559,31 @@ const ServerCard = ({
     server.visibility ?? server.config?.visibility,
   );
   const visibilityOptions = getServerVisibilityOptions(translateVisibility, visibility.value);
+  // Optional repository/documentation links (#1495). Missing links render
+  // nothing at all, so a server without metadata keeps the compact row height.
+  const serverLinks: Array<{
+    key: string;
+    href: string;
+    label: string;
+    Icon: LucideIcon;
+  }> = [];
+  if (server.config?.repositoryUrl) {
+    serverLinks.push({
+      key: 'repository',
+      href: server.config.repositoryUrl,
+      label: t('server.repositoryLink'),
+      Icon: Code2,
+    });
+  }
+  if (server.config?.documentationUrl) {
+    serverLinks.push({
+      key: 'documentation',
+      href: server.config.documentationUrl,
+      label: t('server.documentationLink'),
+      Icon: BookOpen,
+    });
+  }
+
   const capabilitySummaries: CapabilitySummary[] = [
     {
       key: 'tools',
@@ -513,10 +630,11 @@ const ServerCard = ({
                 flexShrink: 0,
               }}
             />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span
-                  className="hub-mono truncate"
+                  className="hub-mono min-w-0 max-w-full truncate"
+                  title={server.name}
                   style={{
                     fontSize: 13.5,
                     color: enabled ? 'var(--hub-ink)' : 'var(--hub-ink-3)',
@@ -524,22 +642,22 @@ const ServerCard = ({
                 >
                   {server.name}
                 </span>
-                {supportsReinstall && server.packageVersion && (
+                {displayedVersion && (
                   <span
-                    className="hub-tag flex-shrink-0"
-                    title={t('server.packageVersion')}
+                    className="hub-tag min-w-0"
+                    title={`${t(packageVersion ? 'server.packageVersion' : 'server.reportedVersion')}: ${displayedVersion}`}
                     style={{ fontSize: 11 }}
                   >
-                    v{server.packageVersion}
+                    <span className="truncate">v{displayedVersion}</span>
                   </span>
                 )}
                 {supportsReinstall && server.updateAvailable && server.latestVersion && (
                   <span
-                    className="hub-tag flex-shrink-0"
-                    title={t('server.updateAvailable')}
+                    className="hub-tag min-w-0"
+                    title={`${t('server.updateAvailable')}: ${server.latestVersion}`}
                     style={{ fontSize: 11, color: 'var(--hub-warn)' }}
                   >
-                    ↑ {server.latestVersion}
+                    <span className="truncate">↑ {server.latestVersion}</span>
                   </span>
                 )}
                 {isMcpApp && (
@@ -616,8 +734,39 @@ const ServerCard = ({
                   </div>
                 )}
               </div>
-              {!!server.config?.credentialTemplate?.length && (
-                <Link className="hub-tag text-xs" to={`/credentials?server=${encodeURIComponent(server.name)}`} onClick={(event) => event.stopPropagation()}>{t('credentials.personalBadge')} · {t('credentials.manage')}</Link>
+              {(!!server.config?.credentialTemplate?.length || (isStdioServer && serverHasStagingAdapter)) && (
+                <div className="flex flex-wrap items-center gap-1" style={{ marginTop: 2 }}>
+                  {!!server.config?.credentialTemplate?.length && (
+                    <Link
+                      className="hub-tag text-xs"
+                      to={`/credentials?server=${encodeURIComponent(server.name)}`}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      {t('credentials.personalBadge')} · {t('credentials.manage')}
+                    </Link>
+                  )}
+                  {isStdioServer && serverHasStagingAdapter && (
+                    canManage ? (
+                      <button
+                        type="button"
+                        className="hub-tag accent inline-flex items-center gap-1 text-xs cursor-pointer"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onEdit(server, 'runtime');
+                        }}
+                        title={t('server.stagingTitle')}
+                      >
+                        <Package size={11} aria-hidden="true" />
+                        {t('server.stagingTitle')}: {serverStagingAdapter}
+                      </button>
+                    ) : (
+                      <span className="hub-tag accent inline-flex items-center gap-1 text-xs">
+                        <Package size={11} aria-hidden="true" />
+                        {t('server.stagingTitle')}: {serverStagingAdapter}
+                      </span>
+                    )
+                  )}
+                </div>
               )}
               {server.config?.description && (
                 <div
@@ -628,18 +777,72 @@ const ServerCard = ({
                   {server.config.description}
                 </div>
               )}
+              {getServerTagList(server).length > 0 && (
+                <div className="flex flex-wrap gap-1" style={{ marginTop: 3 }}>
+                  {getServerTagList(server).map((tag) => (
+                    <span key={tag} className="hub-tag text-[11px]">
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {serverLinks.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2" style={{ marginTop: 3 }}>
+                  {serverLinks.map(({ key, href, label, Icon }) => (
+                    <a
+                      key={key}
+                      className="inline-flex items-center gap-1 text-[11.5px] hover:underline"
+                      style={{ color: 'var(--hub-ink-2)' }}
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={href}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <Icon size={11} aria-hidden="true" />
+                      {label}
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
           {/* Status */}
-          <div className="hub-server-card-status-cell min-w-0">
-            <ServerStatusDot
-              status={server.status}
-              enabled={server.enabled}
-              startOnDemand={server.config?.startOnDemand === true}
-              onAuthClick={handleOAuth}
-              className="hub-server-card-status"
-            />
+          <div className={`hub-server-card-status-cell min-w-0${enabled && server.recovery ? ' hub-server-card-recovering' : ''}`}>
+            {!server.requestScoped &&
+            server.config?.oauth?.enabled !== false &&
+            server.config?.oauth?.identityMode === 'personal' ? (
+              <PersonalOAuthControls serverName={server.name} enabled={enabled} />
+            ) : (
+              <ServerStatusDot
+                status={server.status}
+                enabled={server.enabled}
+                startOnDemand={server.config?.startOnDemand === true}
+                requestScoped={server.requestScoped}
+                onAuthClick={handleOAuth}
+                className="hub-server-card-status"
+              />
+            )}
+            {enabled && server.recovery && (
+              <div className="text-xs mt-1" style={{ color: 'var(--hub-ink-3)', maxWidth: 160 }}>
+                <div>
+                  {server.recovery.nextAttemptAt
+                    ? t('server.retryScheduled', {
+                        time: new Date(server.recovery.nextAttemptAt).toLocaleTimeString(undefined, { hour12: false }),
+                      })
+                    : t('server.reconnecting')}
+                </div>
+                {server.recovery.lastAttemptAt && (
+                  <div>
+                    {t('server.lastRetry', {
+                      count: server.recovery.attempts,
+                      time: new Date(server.recovery.lastAttemptAt).toLocaleTimeString(undefined, { hour12: false }),
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Transport */}
@@ -654,6 +857,18 @@ const ServerCard = ({
             ) : (
               <span style={{ color: 'var(--hub-ink-3)', fontSize: 12 }}>—</span>
             )}
+            {!server.requestScoped &&
+              server.config?.type !== 'openapi' &&
+              server.config?.type !== 'graphql' && (
+              <span className="hub-server-card-protocol" title={t('server.protocolVersion')}>
+                MCP{' '}
+                {enabled && server.status === 'connected' && server.protocolVersion ? (
+                  <span className="whitespace-nowrap">{server.protocolVersion}</span>
+                ) : (
+                  t('server.protocolVersionUnknown')
+                )}
+              </span>
+            )}
           </div>
 
           <div className="hub-server-card-visibility min-w-0" onClick={(e) => e.stopPropagation()}>
@@ -663,21 +878,16 @@ const ServerCard = ({
                 className="w-full"
                 overlayStyle={{ borderRadius: 6 }}
               >
-                <select
+                <Select
                   value={visibility.value}
                   onChange={handleVisibilityChange}
                   disabled={isUpdatingVisibility}
-                  className="hub-server-card-select w-full rounded-md border px-2 py-1 text-[11.5px] bg-[var(--hub-surface)] text-[var(--hub-ink)]"
-                  style={{ borderColor: 'var(--hub-line-2)' }}
+                  size="sm"
+                  className="w-full"
                   aria-label={t('server.visibility', 'Visibility')}
                   title={visibility.longLabel}
-                >
-                  {visibilityOptions.map((option) => (
-                    <option key={option.value} value={option.value} disabled={option.disabled}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
+                  options={visibilityOptions}
+                />
               </LoadingControl>
             ) : (
               <span
@@ -692,11 +902,16 @@ const ServerCard = ({
           {/* Tools / Prompts / Resources counts */}
           {capabilitySummaries.map(({ key, icon: Icon, total, enabled: enabledCount, label }) => {
             const isEmpty = total === 0;
+            const hasNew = key === 'tools' && newTools.length > 0;
             return (
               <span
                 key={key}
-                className={`hub-server-capability-stat hub-mono hub-num ${isEmpty ? 'is-empty' : ''}`}
-                title={`${label}: ${enabledCount}/${total}`}
+                className={`hub-server-capability-stat hub-mono hub-num ${isEmpty ? 'is-empty' : ''} ${hasNew ? 'has-new' : ''}`}
+                title={
+                  hasNew
+                    ? `${label}: ${enabledCount}/${total} · ${t('server.newToolsCount', { count: newTools.length })}`
+                    : `${label}: ${enabledCount}/${total}`
+                }
               >
                 <span className="text-[var(--hub-ink-3)]">
                   <CapabilityIcon icon={Icon} />
@@ -755,7 +970,7 @@ const ServerCard = ({
                   e.stopPropagation();
                   setShowMenu((v) => !v);
                 }}
-                aria-label="More"
+                aria-label={t('common.moreActions')}
                 aria-busy={isDuplicating}
               >
                 {isDuplicating ? (
@@ -876,6 +1091,26 @@ const ServerCard = ({
               padding: '14px 16px 16px 38px',
             }}
           >
+            {server.config?.description && (
+              <section
+                className="mb-3"
+                aria-labelledby={`server-about-${server.name}`}
+              >
+                <h3
+                  id={`server-about-${server.name}`}
+                  className="text-[11px] font-medium tracking-wide uppercase"
+                  style={{ color: 'var(--hub-ink-3)', marginBottom: 6 }}
+                >
+                  {t('server.description')}
+                </h3>
+                <p
+                  className="text-[13px] leading-5 whitespace-pre-wrap break-words m-0"
+                  style={{ color: 'var(--hub-ink-2)' }}
+                >
+                  {server.config.description}
+                </p>
+              </section>
+            )}
             {/* Capability tabs + endpoint on same row */}
             <div className="flex items-center gap-1 mb-2 flex-wrap">
               {capabilitySummaries.map((tab) => {
@@ -897,6 +1132,11 @@ const ServerCard = ({
                     <span className="hub-mono hub-num" style={{ color: 'var(--hub-ink-3)', fontSize: 11 }}>
                       {tab.total === 0 ? '0' : `${tab.enabled}/${tab.total}`}
                     </span>
+                    {tab.key === 'tools' && newTools.length > 0 && (
+                      <span className="hub-tag accent" title={t('server.newToolsCount', { count: newTools.length })}>
+                        +{newTools.length}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -944,7 +1184,7 @@ const ServerCard = ({
                   </button>
                 </div>
                 <div className="hub-endpoint" style={{ height: 26 }}>
-                  <div className="hub-endpoint-label">/api/</div>
+                  <div className="hub-endpoint-label">/openapi/</div>
                   <div
                     className="hub-endpoint-url"
                     title={serverOpenApiEndpoint}
@@ -985,14 +1225,40 @@ const ServerCard = ({
 
             {expandedTab === 'tools' && server.tools && (
               <div className="space-y-3 mt-2">
+                {newTools.length > 0 && (
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md"
+                    style={{ background: 'var(--hub-accent-soft)', color: 'var(--hub-accent)', fontSize: 12 }}
+                  >
+                    <span>{t('server.newToolsSinceLastReview', { count: newTools.length })}</span>
+                    <button
+                      type="button"
+                      className="hub-btn sm shrink-0"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        acknowledgeNewTools();
+                      }}
+                    >
+                      {t('server.markToolsSeen')}
+                    </button>
+                  </div>
+                )}
                 {server.tools.map((tool, index) => (
                   <ToolCard
                     key={index}
                     server={server.name}
                     tool={tool}
+                    serverTags={getServerTagList(server)}
+                    isNew={newToolSet.has(upstreamToolName(server.name, tool.name, nameSeparator))}
                     readOnly={!canManage}
+                    isStdioServer={isStdioServer}
+                    serverHasStagingAdapter={serverHasStagingAdapter}
+                    serverStagingAdapter={serverStagingAdapter}
+                    onConfigureServerStaging={canManage ? () => onEdit(server, 'runtime') : undefined}
                     onToggle={handleToolToggle}
                     onDescriptionUpdate={handleToolDescriptionUpdate}
+                    onTagsUpdate={handleToolTagsUpdate}
+                    onFileStagingUpdate={onRefresh}
                     cost={cost?.items.find((i) => i.kind === 'tool' && i.name === tool.name)?.cost}
                   />
                 ))}

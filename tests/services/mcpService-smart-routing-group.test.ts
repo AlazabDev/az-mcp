@@ -34,6 +34,7 @@ jest.mock('../../src/services/sseService.js', () => ({
 }));
 
 jest.mock('../../src/dao/index.js', () => ({
+  getSystemConfigDao: jest.fn(() => ({ get: async () => ({}) })),
   getGroupDao: jest.fn(() => ({
     findByName: jest.fn(() => Promise.resolve(null)),
     findById: jest.fn(() => Promise.resolve(null)),
@@ -106,6 +107,7 @@ jest.mock('../../src/config/index.js', () => ({
   expandEnvVars: jest.fn((val: string) => val),
   replaceEnvVars: jest.fn((val: any) => val),
   getNameSeparator: jest.fn(() => '::'),
+  getSettingsPath: jest.fn(() => `${process.env.TEMP || process.env.TMPDIR || '/tmp'}/mcphub-test-${process.pid}.json`),
   default: {
     mcpHubName: 'test-hub',
     mcpHubVersion: '1.0.0',

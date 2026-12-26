@@ -5,11 +5,16 @@ import { EventEmitter } from 'node:events';
 import { getSettingsPath } from '../config/index.js';
 import { getCredentialBindingDao } from '../dao/DaoFactory.js';
 import { RequestContextService } from './requestContextService.js';
+import { runAfterTransactionCommit } from '../db/transactionContext.js';
 import { getT } from '../utils/i18n.js';
+import { isDatabaseModeEnabled } from '../utils/systemConfigCache.js';
 import { logger } from '../utils/logger.js';
 import type { ServerConfig, StoredCredentialBinding } from '../types/index.js';
 import {
   CredentialBindingError,
+  applyCredentialPrefix,
+  isCredentialValueAllowed,
+  resolveCredentialUrl,
   argumentCredentialBindings,
   credentialSlotId,
   validateCredentialTemplate,
@@ -49,6 +54,11 @@ const encryptionKey = async (allowCreate = false): Promise<Buffer> => {
       'Personal credential encryption key is missing. Restore the key file or MCPHUB_CREDENTIAL_ENCRYPTION_KEY before using existing bindings',
     );
   if (!allowCreate) throw missing();
+  if (isDatabaseModeEnabled()) {
+    throw new CredentialBindingError(
+      'Database mode requires MCPHUB_CREDENTIAL_ENCRYPTION_KEY before saving personal credentials. Configure a persistent 32-byte base64 key; if bindings already exist, restore their original key. Automatic local key generation is disabled because container replacement can lose the key',
+    );
+  }
   const hasBindings = await getCredentialBindingDao().hasBindings();
   // Another process may have created the key while storage was being checked.
   const createdElsewhere = readKey();
@@ -81,7 +91,7 @@ const encryptionKey = async (allowCreate = false): Promise<Buffer> => {
 const bindingIdentity = (serverName: string, username: string): Buffer =>
   Buffer.from(JSON.stringify([serverName, username]));
 
-const encrypt = async (
+export const encryptCredentialValues = async (
   serverName: string,
   username: string,
   values: Record<string, string>,
@@ -98,7 +108,9 @@ const encrypt = async (
   ].join('.');
 };
 
-const decrypt = async (binding: StoredCredentialBinding): Promise<Record<string, string>> => {
+export const decryptCredentialValues = async (
+  binding: StoredCredentialBinding,
+): Promise<Record<string, string>> => {
   const key = await encryptionKey();
   try {
     const [version, iv, tag, ciphertext] = binding.encryptedValues.split('.');
@@ -142,16 +154,31 @@ export const getCredentialBindingStatus = async (
   serverName: string,
   username: string,
   config: ServerConfig,
+  includePreviews = false,
 ) => {
   const binding = await getCredentialBindingDao().get(serverName, username);
   const slots = validateCredentialTemplate(config) || [];
-  const values = binding ? await decrypt(binding) : {};
+  const values = binding ? await decryptCredentialValues(binding) : {};
   const configuredSlots = slots
-    .map(credentialSlotId)
-    .filter((id) => typeof values[id] === 'string' && values[id].length > 0);
+    .filter((slot) => isCredentialValueAllowed(slot, values[credentialSlotId(slot)]))
+    .map(credentialSlotId);
   return {
     configured: slots.length > 0 && configuredSlots.length === slots.length,
     configuredSlots,
+    ...(includePreviews
+      ? {
+          valuePreviews: Object.fromEntries(
+            configuredSlots.map((id) => {
+              const characters = Array.from(values[id]);
+              const visible = characters.length <= 4 ? 1 : characters.length <= 8 ? 2 : 4;
+              return [
+                id,
+                `••••${characters.length > 1 ? characters.slice(-visible).join('') : ''}`,
+              ];
+            }),
+          ),
+        }
+      : {}),
     updatedAt: binding?.updatedAt ?? null,
   };
 };
@@ -161,6 +188,7 @@ export const saveCredentialBinding = async (
   username: string,
   config: ServerConfig,
   values: unknown,
+  guard?: { expected: string | undefined },
 ): Promise<void> => {
   const slots = validateCredentialTemplate(config) || [];
   if (!slots.length)
@@ -183,13 +211,65 @@ export const saveCredentialBinding = async (
     throw new CredentialBindingError(
       'Provide a non-empty value for every declared slot; undeclared slots and invalid header values are not allowed',
     );
-  await getCredentialBindingDao().save({
+  if (slots.some((slot) => !isCredentialValueAllowed(slot, record[credentialSlotId(slot)])))
+    throw new CredentialBindingError('Invalid URL credential binding');
+  const binding: StoredCredentialBinding = {
     serverName,
     username,
-    encryptedValues: await encrypt(serverName, username, record as Record<string, string>),
+    encryptedValues: await encryptCredentialValues(
+      serverName,
+      username,
+      record as Record<string, string>,
+    ),
     updatedAt: new Date().toISOString(),
+  };
+  const dao = getCredentialBindingDao();
+  if (guard) {
+    if (!(await dao.compareAndSave(binding, guard.expected)))
+      throw new CredentialBindingError('Target credentials changed; refresh and try again');
+  } else await dao.save(binding);
+  await runAfterTransactionCommit(() => {
+    credentialBindingEvents.emit('invalidate', { serverName, username });
   });
-  credentialBindingEvents.emit('invalidate', { serverName, username });
+};
+
+// Copy only declared slots for one user; never return plaintext to the dashboard.
+export const copyPersonalCredentialBinding = async (
+  sourceName: string,
+  targetName: string,
+  username: string,
+  sourceConfig: ServerConfig,
+  targetConfig: ServerConfig,
+  overwrite = false,
+): Promise<void> => {
+  if (sourceName === targetName)
+    throw new CredentialBindingError('Choose a different source server');
+  const sourceSlots = validateCredentialTemplate(sourceConfig) || [];
+  const targetSlots = validateCredentialTemplate(targetConfig) || [];
+  const canonicalId = (slot: (typeof sourceSlots)[number]) =>
+    slot.target === 'headers' ? credentialSlotId(slot).toLowerCase() : credentialSlotId(slot);
+  const matchingSlots = targetSlots.map((target) => ({
+    target,
+    source: sourceSlots.find((source) => canonicalId(source) === canonicalId(target)),
+  }));
+  if (!targetSlots.length || matchingSlots.some(({ source }) => !source))
+    throw new CredentialBindingError('Source and target credential slots are incompatible');
+  const dao = getCredentialBindingDao();
+  const source = await dao.get(sourceName, username);
+  if (!source) throw new CredentialBindingError('Source credentials are not configured');
+  const existing = await dao.get(targetName, username);
+  if (existing && !overwrite)
+    throw new CredentialBindingError('Confirm overwriting the existing target credentials');
+  const sourceValues = await decryptCredentialValues(source);
+  const values = Object.fromEntries(
+    matchingSlots.map(({ target, source }) => [
+      credentialSlotId(target),
+      sourceValues[credentialSlotId(source!)],
+    ]),
+  );
+  await saveCredentialBinding(targetName, username, targetConfig, values, {
+    expected: existing?.encryptedValues,
+  });
 };
 
 export const deleteCredentialBindings = async (filter: {
@@ -197,7 +277,9 @@ export const deleteCredentialBindings = async (filter: {
   username?: string;
 }): Promise<void> => {
   await getCredentialBindingDao().delete(filter);
-  credentialBindingEvents.emit('invalidate', filter);
+  await runAfterTransactionCommit(() => {
+    credentialBindingEvents.emit('invalidate', filter);
+  });
 };
 
 // Copies every binding of a server being renamed to the new name. The server
@@ -215,7 +297,7 @@ export const copyCredentialBindings = async (oldName: string, newName: string): 
     if (!binding) continue;
     let values: Record<string, string>;
     try {
-      values = await decrypt(binding);
+      values = await decryptCredentialValues(binding);
     } catch (error) {
       throw new CredentialBindingError(
         `Cannot rename '${oldName}': the credential binding of user '${username}' cannot be decrypted (${error instanceof Error ? error.message : String(error)}). Restore the encryption key, or have the user replace or delete that binding, then rename again`,
@@ -224,7 +306,7 @@ export const copyCredentialBindings = async (oldName: string, newName: string): 
     copies.push({
       ...binding,
       serverName: newName,
-      encryptedValues: await encrypt(newName, username, values),
+      encryptedValues: await encryptCredentialValues(newName, username, values),
     });
   }
   try {
@@ -239,7 +321,9 @@ export const copyCredentialBindings = async (oldName: string, newName: string): 
     );
     throw error;
   }
-  credentialBindingEvents.emit('invalidate', { serverName: newName });
+  await runAfterTransactionCommit(() => {
+    credentialBindingEvents.emit('invalidate', { serverName: newName });
+  });
 };
 
 export const resolveCredentialBinding = async (
@@ -250,9 +334,10 @@ export const resolveCredentialBinding = async (
   const slots = validateCredentialTemplate(config) || [];
   const binding = await getCredentialBindingDao().get(serverName, username);
   if (!binding) throw missingCredentialError(serverName);
-  const values = await decrypt(binding);
+  const values = await decryptCredentialValues(binding);
   const resolved: ServerConfig = {
     ...config,
+    url: resolveCredentialUrl(config, values),
     env: { ...config.env },
     headers: { ...config.headers },
   };
@@ -260,6 +345,7 @@ export const resolveCredentialBinding = async (
   for (const slot of slots) {
     const value = values[credentialSlotId(slot)];
     if (typeof value !== 'string' || !value.length) throw missingCredentialError(serverName);
+    if (slot.target === 'url') continue;
     if (slot.target === 'args') {
       argumentValues[slot.name] = value;
       continue;
@@ -269,7 +355,7 @@ export const resolveCredentialBinding = async (
         if (name.toLowerCase() === slot.name.toLowerCase()) delete resolved.headers![name];
       }
     }
-    resolved[slot.target]![slot.name] = value;
+    resolved[slot.target]![slot.name] = applyCredentialPrefix(slot, value);
   }
   argumentCredentialBindings.set(resolved, argumentValues);
   // Caller-supplied passthrough headers must never override a bound slot.
@@ -283,6 +369,13 @@ export const resolveCredentialBinding = async (
     resolved.openapi = {
       ...config.openapi,
       passthroughHeaders: config.openapi.passthroughHeaders?.filter(
+        (name) => !boundHeaders.has(name.toLowerCase()),
+      ),
+    };
+  if (config.graphql)
+    resolved.graphql = {
+      ...config.graphql,
+      passthroughHeaders: config.graphql.passthroughHeaders?.filter(
         (name) => !boundHeaders.has(name.toLowerCase()),
       ),
     };

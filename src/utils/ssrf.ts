@@ -21,6 +21,7 @@ export interface AssertSafeUrlOptions {
   allowInternal?: boolean;
   lookup?: SsrfLookup;
   allowedCidrs?: string[];
+  serverId?: string;
 }
 
 export function validateAllowedCidrs(value: unknown): value is string[] {
@@ -40,10 +41,51 @@ export function validateAllowedCidrs(value: unknown): value is string[] {
   );
 }
 
+export function validateFakeIpExceptions(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every((rule) => {
+      if (
+        !rule ||
+        typeof rule.serverId !== 'string' ||
+        !rule.serverId.trim() ||
+        typeof rule.hostname !== 'string'
+      )
+        return false;
+      const host = rule.hostname;
+      return (
+        host.length <= 253 &&
+        host === host.toLowerCase() &&
+        isIP(host) === 0 &&
+        host.includes('.') &&
+        host
+          .split('.')
+          .every((label: string) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      );
+    })
+  );
+}
+
+function allowsFakeIp(ip: string, hostname?: string, serverId?: string): boolean {
+  if (!hostname || !serverId || isIP(hostname) || isIP(ip) !== 4) return false;
+  const n = ipv4ToInt(ip);
+  if (n < 0xc6120000 || n > 0xc613ffff) return false;
+  const rules = getCachedSystemConfig()?.network?.fakeIpExceptions;
+  return (
+    validateFakeIpExceptions(rules) &&
+    rules!.some((rule) => rule.serverId === serverId && rule.hostname === hostname.toLowerCase())
+  );
+}
+
 // Read on each request/socket lookup so removing a range also affects existing clients.
-function isDisallowedIp(ip: string, allowedCidrs?: string[]): boolean {
+function isDisallowedIp(
+  ip: string,
+  allowedCidrs?: string[],
+  hostname?: string,
+  serverId?: string,
+): boolean {
   if (!isIP(ip)) return true;
-  if (!isBlockedIp(ip)) return false;
+  if (!isBlockedIp(ip) || allowsFakeIp(ip, hostname, serverId)) return false;
   const cidrs = allowedCidrs ?? getCachedSystemConfig()?.network?.allowedCidrs ?? [];
   if (!validateAllowedCidrs(cidrs)) return true;
   const blockList = new BlockList();
@@ -65,6 +107,8 @@ const IPV4_BLOCKED_RANGES: Array<[number, number]> = [
   [0xc0000000, 0xc00000ff], // 192.0.0.0/24 IETF protocol assignments
   [0xc0a80000, 0xc0a8ffff], // 192.168.0.0/16 RFC1918
   [0xc6120000, 0xc613ffff], // 198.18.0.0/15 benchmarking
+  [0xe0000000, 0xefffffff], // 224.0.0.0/4 multicast
+  [0xf0000000, 0xffffffff], // 240.0.0.0/4 reserved / broadcast
 ];
 
 function ipv4ToInt(ip: string): number {
@@ -141,11 +185,18 @@ const defaultLookup: SsrfLookup = async (host) => {
 
 /** Validate the very DNS result handed to the socket, without a second resolution. */
 export const createSafeLookup =
-  (lookup: SsrfLookup = defaultLookup, allowedCidrs?: string[]): LookupFunction =>
+  (
+    lookup: SsrfLookup = defaultLookup,
+    allowedCidrs?: string[],
+    serverId?: string,
+  ): LookupFunction =>
   (hostname, options, callback) => {
     void lookup(hostname)
       .then((addresses) => {
-        if (!addresses.length || addresses.some((ip) => isDisallowedIp(ip, allowedCidrs))) {
+        if (
+          !addresses.length ||
+          addresses.some((ip) => isDisallowedIp(ip, allowedCidrs, hostname, serverId))
+        ) {
           throw new UnsafeUrlError(`Blocked or empty DNS result for ${hostname}`);
         }
         const records = addresses
@@ -180,7 +231,7 @@ export async function assertSafeUrl(
   rawUrl: string,
   opts: AssertSafeUrlOptions = {},
 ): Promise<string> {
-  const { allowInternal = false, lookup = defaultLookup, allowedCidrs } = opts;
+  const { allowInternal = false, lookup = defaultLookup, allowedCidrs, serverId } = opts;
 
   let parsed: URL;
   try {
@@ -215,7 +266,7 @@ export async function assertSafeUrl(
     throw new UnsafeUrlError(`No addresses resolved for host: ${host}`);
   }
   for (const addr of addresses) {
-    if (isDisallowedIp(addr, allowedCidrs)) {
+    if (isDisallowedIp(addr, allowedCidrs, host, serverId)) {
       throw new UnsafeUrlError(`Host ${host} resolves to blocked address: ${addr}`);
     }
   }
@@ -230,26 +281,41 @@ export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Respo
 // fetch auto-follow to an attacker-chosen internal address. Validates the
 // resolved Location (absolute or relative) on every hop and caps the chain
 // at maxHops to avoid redirect loops.
+const CROSS_ORIGIN_SENSITIVE_HEADERS = ['authorization', 'cookie', 'proxy-authorization'];
+
+function stripSensitiveRedirectHeaders(init?: RequestInit): RequestInit | undefined {
+  if (!init?.headers) {
+    return init;
+  }
+  const sanitized = new Headers(init.headers);
+  for (const name of CROSS_ORIGIN_SENSITIVE_HEADERS) {
+    sanitized.delete(name);
+  }
+  return { ...init, headers: sanitized };
+}
+
 export function createRedirectValidatingFetch(
   baseFetch: FetchLike,
   allowInternal: boolean,
   lookup: SsrfLookup = defaultLookup,
   allowedCidrs?: string[],
-): FetchLike {
+  serverId?: string,
+): FetchLike & { dispose(): Promise<void> } {
   const maxHops = 5;
   const dispatcher = allowInternal
     ? undefined
-    : lookup === defaultLookup && allowedCidrs === undefined
+    : !serverId && lookup === defaultLookup && allowedCidrs === undefined
       ? safeDispatcher
-      : lookup === defaultLookup && allowedCidrs?.length === 0
+      : !serverId && lookup === defaultLookup && allowedCidrs?.length === 0
         ? publicOnlyDispatcher
-        : new Agent({ connect: { lookup: createSafeLookup(lookup, allowedCidrs) } });
-  return async (url, init) => {
+        : new Agent({ connect: { lookup: createSafeLookup(lookup, allowedCidrs, serverId) } });
+  const guardedFetch: FetchLike = async (url, init) => {
     let currentUrl = typeof url === 'string' ? url : url.toString();
+    let currentInit = init;
     let hops = 0;
-    currentUrl = await assertSafeUrl(currentUrl, { allowInternal, lookup, allowedCidrs });
+    currentUrl = await assertSafeUrl(currentUrl, { allowInternal, lookup, allowedCidrs, serverId });
     let response = await baseFetch(currentUrl, {
-      ...init,
+      ...currentInit,
       ...(dispatcher ? { dispatcher } : {}),
       redirect: 'manual',
     });
@@ -263,11 +329,25 @@ export function createRedirectValidatingFetch(
       if (!location) {
         return response;
       }
-      const resolvedUrl = new URL(location, currentUrl).toString();
-      currentUrl = await assertSafeUrl(resolvedUrl, { allowInternal, lookup, allowedCidrs });
+      let resolvedUrl: string;
+      try {
+        resolvedUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw new UnsafeUrlError(`Invalid redirect Location: ${location}`);
+      }
+      const nextUrl = await assertSafeUrl(resolvedUrl, {
+        allowInternal,
+        lookup,
+        allowedCidrs,
+        serverId,
+      });
+      if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+        currentInit = stripSensitiveRedirectHeaders(currentInit);
+      }
+      currentUrl = nextUrl;
       hops++;
       response = await baseFetch(currentUrl, {
-        ...init,
+        ...currentInit,
         ...(dispatcher ? { dispatcher } : {}),
         redirect: 'manual',
       });
@@ -277,4 +357,11 @@ export function createRedirectValidatingFetch(
     }
     return response;
   };
+  return Object.assign(guardedFetch, {
+    async dispose() {
+      if (dispatcher && dispatcher !== safeDispatcher && dispatcher !== publicOnlyDispatcher) {
+        await dispatcher.destroy();
+      }
+    },
+  });
 }

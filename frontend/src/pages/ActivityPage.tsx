@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Navigate } from 'react-router-dom';
+import { Eye } from 'lucide-react';
+import { useAuth } from '@/contexts/AuthContext';
 import {
   Activity,
   ActivityStats,
@@ -8,6 +11,7 @@ import {
   ActivityStatus,
 } from '@/types';
 import {
+  checkActivityAvailable,
   getActivities,
   getActivityById,
   getActivityStats,
@@ -15,6 +19,8 @@ import {
   deleteOldActivities,
 } from '@/services/activityService';
 import Pagination from '@/components/ui/Pagination';
+import AppLoading from '@/components/ui/AppLoading';
+import { Select } from '@/components/ui/Select';
 
 // Pagination info type
 interface PaginationInfo {
@@ -28,10 +34,39 @@ interface PaginationInfo {
 
 const STATUS_OPTIONS: ActivityStatus[] = ['success', 'error'];
 
+const TH_STYLE: React.CSSProperties = {
+  padding: '9px 12px',
+  textAlign: 'left',
+  fontSize: 11,
+  color: 'var(--hub-ink-3)',
+  textTransform: 'uppercase',
+  letterSpacing: '0.08em',
+  fontWeight: 500,
+};
+
 const isValidStatus = (value: string): value is ActivityStatus =>
   STATUS_OPTIONS.includes(value as ActivityStatus);
 
 const ActivityPage: React.FC = () => {
+  const [available, setAvailable] = useState<boolean>();
+
+  useEffect(() => {
+    let active = true;
+    void checkActivityAvailable().then((enabled) => {
+      if (active) setAvailable(enabled);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (available === undefined) return <AppLoading />;
+  return available ? <ActivityView /> : <Navigate to="/" replace />;
+};
+
+const ActivityView: React.FC = () => {
+  const { auth } = useAuth();
+  const isAdmin = auth.user?.isAdmin === true;
   const { t } = useTranslation();
 
   // State
@@ -148,7 +183,7 @@ const ActivityPage: React.FC = () => {
       filters.status = searchStatus;
     }
     if (searchGroup) filters.group = searchGroup;
-    if (searchUsername) filters.username = searchUsername;
+    if (isAdmin && searchUsername) filters.username = searchUsername;
     if (searchKeyName) filters.keyName = searchKeyName;
 
     setAppliedFilters(filters);
@@ -218,11 +253,13 @@ const ActivityPage: React.FC = () => {
                 marginTop: 6,
                 letterSpacing: '-0.02em',
                 color:
-                  s.tone === 'ok'
-                    ? 'oklch(0.4 0.13 145)'
-                    : s.tone === 'err'
-                      ? 'oklch(0.45 0.18 25)'
-                      : 'var(--hub-ink)',
+                  s.value === 0
+                    ? 'var(--hub-ink)'
+                    : s.tone === 'ok'
+                      ? 'oklch(0.4 0.13 145)'
+                      : s.tone === 'err'
+                        ? 'oklch(0.45 0.18 25)'
+                        : 'var(--hub-ink)',
               }}
             >
               {s.value}
@@ -412,50 +449,52 @@ const ActivityPage: React.FC = () => {
               </datalist>
             )}
           </div>
-          <div className="flex-1 min-w-[140px]">
-            <label className="sr-only" htmlFor="activity-username">
-              {t('activity.user')}
-            </label>
-            <div className="relative">
-              <input
-                id="activity-username"
-                type="text"
-                value={searchUsername}
-                onChange={(e) => setSearchUsername(e.target.value)}
-                placeholder={t('activity.searchUsername')}
-                className="hub-input pr-9"
-                list="username-options"
-              />
-              {searchUsername && (
-                <button
-                  onClick={() => setSearchUsername('')}
-                  className="absolute inset-y-0 right-2 flex items-center text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
-                  aria-label={t('common.clear')}
-                  type="button"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    className="h-4 w-4"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
+          {isAdmin && (
+            <div className="flex-1 min-w-[140px]">
+              <label className="sr-only" htmlFor="activity-username">
+                {t('activity.user')}
+              </label>
+              <div className="relative">
+                <input
+                  id="activity-username"
+                  type="text"
+                  value={searchUsername}
+                  onChange={(e) => setSearchUsername(e.target.value)}
+                  placeholder={t('activity.searchUsername')}
+                  className="hub-input pr-9"
+                  list="username-options"
+                />
+                {searchUsername && (
+                  <button
+                    onClick={() => setSearchUsername('')}
+                    className="absolute inset-y-0 right-2 flex items-center text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                    aria-label={t('common.clear')}
+                    type="button"
                   >
-                    <path
-                      fillRule="evenodd"
-                      d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
-                      clipRule="evenodd"
-                    />
-                  </svg>
-                </button>
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      className="h-4 w-4"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                    >
+                      <path
+                        fillRule="evenodd"
+                        d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                  </button>
+                )}
+              </div>
+              {filterOptions?.usernames && (
+                <datalist id="username-options">
+                  {filterOptions.usernames.map((username) => (
+                    <option key={username} value={username} />
+                  ))}
+                </datalist>
               )}
             </div>
-            {filterOptions?.usernames && (
-              <datalist id="username-options">
-                {filterOptions.usernames.map((username) => (
-                  <option key={username} value={username} />
-                ))}
-              </datalist>
-            )}
-          </div>
+          )}
           <div className="flex-1 min-w-[140px]">
             <label className="sr-only" htmlFor="activity-keyname">
               {t('activity.keyName')}
@@ -537,110 +576,129 @@ const ActivityPage: React.FC = () => {
 
     return (
       <div className="hub-card overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="min-w-full">
-            <thead style={{ background: 'var(--hub-bg-2)' }}>
-              <tr>
-                {[
-                  t('activity.timestamp'),
-                  t('activity.server'),
-                  t('activity.tool'),
-                  t('activity.duration'),
-                  t('activity.status'),
-                  t('activity.group'),
-                  t('activity.user'),
-                  t('activity.key'),
-                  t('activity.sourceIp'),
-                  t('common.actions'),
-                ].map((label) => (
-                  <th
-                    key={label}
-                    className="hub-mono"
-                    style={{
-                      padding: '9px 14px',
-                      textAlign: 'left',
-                      fontSize: 11,
-                      color: 'var(--hub-ink-3)',
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.08em',
-                      fontWeight: 500,
-                    }}
-                  >
-                    {label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {activities.map((activity) => (
+        <table className="w-full table-fixed">
+          <thead style={{ background: 'var(--hub-bg-2)' }}>
+            <tr>
+              <th className="hub-mono w-[104px] md:w-[128px]" style={TH_STYLE}>
+                {t('activity.timestamp')}
+              </th>
+              <th className="hub-mono" style={TH_STYLE}>
+                {t('activity.call')}
+              </th>
+              <th
+                className="hub-mono hidden w-[88px] md:table-cell"
+                style={{ ...TH_STYLE, textAlign: 'right' }}
+              >
+                {t('activity.duration')}
+              </th>
+              <th className="hub-mono w-[92px] md:w-[104px]" style={TH_STYLE}>
+                {t('activity.status')}
+              </th>
+              <th className="hub-mono hidden w-[200px] lg:table-cell xl:w-[240px]" style={TH_STYLE}>
+                {t('activity.source')}
+              </th>
+              <th className="w-[52px]" style={TH_STYLE}>
+                <span className="sr-only">{t('common.actions')}</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {activities.map((activity) => {
+              const time = new Date(activity.timestamp);
+              const sourceMeta = [activity.group, activity.keyName, activity.sourceIp]
+                .filter(Boolean)
+                .join(' · ');
+              return (
                 <tr
                   key={activity.id}
-                  className="transition-colors hover:bg-[var(--hub-surface-hover)]"
+                  onClick={() => handleViewDetails(activity)}
+                  className="cursor-pointer transition-colors hover:bg-[var(--hub-surface-hover)]"
                   style={{ borderTop: '1px solid var(--hub-line-2)' }}
                 >
                   <td
-                    className="hub-mono whitespace-nowrap"
-                    style={{ padding: '10px 14px', fontSize: 12, color: 'var(--hub-ink-2)' }}
+                    className="hub-mono hub-num px-3 py-2.5"
+                    title={formatTimestamp(activity.timestamp)}
                   >
-                    {formatTimestamp(activity.timestamp)}
+                    <div
+                      className="whitespace-nowrap text-[12px]"
+                      style={{ color: 'var(--hub-ink-2)' }}
+                    >
+                      {time.toLocaleTimeString()}
+                    </div>
+                    <div
+                      className="whitespace-nowrap text-[11px]"
+                      style={{ color: 'var(--hub-ink-3)' }}
+                    >
+                      {time.toLocaleDateString()}
+                    </div>
                   </td>
-                  <td style={{ padding: '10px 14px' }}>
-                    <span className="hub-tag">{activity.server}</span>
-                  </td>
-                  <td style={{ padding: '10px 14px' }}>
-                    <span className="hub-tag accent">{activity.tool}</span>
+                  <td className="px-3 py-2.5">
+                    <div>
+                      <span className="hub-tag accent max-w-full" title={activity.tool}>
+                        <span className="truncate">{activity.tool}</span>
+                      </span>
+                    </div>
+                    <div className="mt-1">
+                      <span className="hub-tag max-w-full" title={activity.server}>
+                        <span className="truncate">{activity.server}</span>
+                      </span>
+                    </div>
                   </td>
                   <td
-                    className="hub-mono hub-num whitespace-nowrap"
-                    style={{ padding: '10px 14px', fontSize: 12, color: 'var(--hub-ink-2)' }}
+                    className="hub-mono hub-num hidden whitespace-nowrap px-3 py-2.5 text-right text-[12px] md:table-cell"
+                    style={{ color: 'var(--hub-ink-2)' }}
                   >
                     {formatDuration(activity.duration)}
                   </td>
-                  <td style={{ padding: '10px 14px' }} className="whitespace-nowrap">
+                  <td className="px-3 py-2.5">
                     <span
-                      className={`hub-status ${activity.status === 'success' ? 'ok' : 'err'}`}
+                      className={`hub-status max-w-full ${activity.status === 'success' ? 'ok' : 'err'}`}
                     >
                       <span className="hub-dot" />
-                      {activity.status === 'success'
-                        ? t('activity.statusSuccess')
-                        : t('activity.statusError')}
+                      <span className="hub-status-label">
+                        {activity.status === 'success'
+                          ? t('activity.statusSuccess')
+                          : t('activity.statusError')}
+                      </span>
                     </span>
                   </td>
-                  <td
-                    style={{ padding: '10px 14px', fontSize: 12, color: 'var(--hub-ink-3)' }}
-                  >
-                    {activity.group || '—'}
-                  </td>
-                  <td
-                    style={{ padding: '10px 14px', fontSize: 12, color: 'var(--hub-ink-3)' }}
-                  >
-                    {activity.username || '—'}
-                  </td>
-                  <td
-                    style={{ padding: '10px 14px', fontSize: 12, color: 'var(--hub-ink-3)' }}
-                  >
-                    {activity.keyName || '—'}
-                  </td>
-                  <td
-                    className="hub-mono whitespace-nowrap"
-                    style={{ padding: '10px 14px', fontSize: 12, color: 'var(--hub-ink-3)' }}
-                  >
-                    {activity.sourceIp || '—'}
-                  </td>
-                  <td style={{ padding: '10px 14px' }}>
-                    <button
-                      onClick={() => handleViewDetails(activity)}
-                      className="hub-btn ghost sm"
-                      style={{ color: 'var(--hub-accent)' }}
+                  <td className="hidden px-3 py-2.5 lg:table-cell">
+                    <div
+                      className="truncate text-[12px]"
+                      style={{ color: 'var(--hub-ink-2)' }}
+                      title={activity.username || undefined}
                     >
-                      {t('common.view')}
+                      {activity.username || '—'}
+                    </div>
+                    {sourceMeta && (
+                      <div
+                        className="hub-mono truncate text-[11px]"
+                        style={{ color: 'var(--hub-ink-3)' }}
+                        title={sourceMeta}
+                      >
+                        {sourceMeta}
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-2 py-2.5 text-right">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleViewDetails(activity);
+                      }}
+                      className="hub-icon-btn sm"
+                      aria-label={t('common.view')}
+                      title={t('common.view')}
+                    >
+                      <Eye size={14} aria-hidden="true" />
                     </button>
                   </td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
     );
   };
@@ -666,7 +724,7 @@ const ActivityPage: React.FC = () => {
             <button
               onClick={() => setShowDetailModal(false)}
               className="hub-icon-btn sm"
-              aria-label="close"
+              aria-label={t('app.closeButton')}
             >
               <svg className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path
@@ -798,26 +856,29 @@ const ActivityPage: React.FC = () => {
     <div>
       <div className="flex items-end justify-between gap-4 mb-6">
         <div>
-          <h1 className="hub-h1">{t('activity.title')}</h1>
+          <h1 className="hub-h1">{t(isAdmin ? 'activity.title' : 'activity.myTitle')}</h1>
           <p className="hub-sub">
-            <span className="hub-num">{pagination?.total ?? activities.length}</span> entries
+            <span className="hub-num">{pagination?.total ?? activities.length}</span>{' '}
+            {t('common.countEntry', { count: pagination?.total ?? activities.length })}
           </p>
         </div>
-        <button onClick={handleCleanup} className="hub-btn danger">
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            className="h-3.5 w-3.5"
-            viewBox="0 0 20 20"
-            fill="currentColor"
-          >
-            <path
-              fillRule="evenodd"
-              d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z"
-              clipRule="evenodd"
-            />
-          </svg>
-          {t('activity.cleanup')}
-        </button>
+        {isAdmin && (
+          <button onClick={handleCleanup} className="hub-btn danger">
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              className="h-3.5 w-3.5"
+              viewBox="0 0 20 20"
+              fill="currentColor"
+            >
+              <path
+                fillRule="evenodd"
+                d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z"
+                clipRule="evenodd"
+              />
+            </svg>
+            {t('activity.cleanup')}
+          </button>
+        )}
       </div>
 
       {error && (
@@ -831,7 +892,11 @@ const ActivityPage: React.FC = () => {
           }}
         >
           <span className="truncate text-[13px]">{error}</span>
-          <button className="hub-icon-btn sm" onClick={() => setError(null)} aria-label="close">
+          <button
+            className="hub-icon-btn sm"
+            onClick={() => setError(null)}
+            aria-label={t('app.closeButton')}
+          >
             <svg
               xmlns="http://www.w3.org/2000/svg"
               className="h-3 w-3"
@@ -882,21 +947,23 @@ const ActivityPage: React.FC = () => {
               <label htmlFor="perPage" className="text-sm text-gray-500 dark:text-gray-400">
                 {t('common.itemsPerPage')}:
               </label>
-              <select
+              <Select
                 id="perPage"
-                value={itemsPerPage}
-                onChange={(e) => {
-                  setItemsPerPage(Number(e.target.value));
+                value={String(itemsPerPage)}
+                onChange={(nextValue) => {
+                  setItemsPerPage(Number(nextValue));
                   setCurrentPage(1);
                 }}
                 disabled={isLoading}
-                className="border border-gray-300 dark:border-gray-600 rounded p-1 text-sm dark:bg-gray-700 dark:text-white outline-none disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <option value={10}>10</option>
-                <option value={20}>20</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-              </select>
+                size="sm"
+                className="w-20"
+                options={[
+                  { value: '10', label: '10' },
+                  { value: '20', label: '20' },
+                  { value: '50', label: '50' },
+                  { value: '100', label: '100' },
+                ]}
+              />
             </div>
           </div>
         </>

@@ -1,10 +1,17 @@
 import { OpenAPIV3 } from 'openapi-types';
-import { Tool } from '../types/index.js';
+import { IGroup, Tool } from '../types/index.js';
 import { getServersInfo } from './mcpService.js';
 import config, { getNameSeparator } from '../config/index.js';
 import { getSystemConfigDao } from '../dao/index.js';
 import { resolveInstallBaseUrl } from '../utils/installBaseUrl.js';
 import { filterModelVisibleTools } from '../utils/mcpApps.js';
+import { applyHiddenParams } from '../utils/toolConfig.js';
+import { filterHostedTools } from './hostedAuthService.js';
+import { isReservedStagingName } from './fileStaging/tools.js';
+import { normalizeToolNameForServer } from '../utils/mcpRouteNames.js';
+import { RequestContextService } from './requestContextService.js';
+import { getToolPolicy } from './toolPolicyService.js';
+import { collectDefinitions, toOpenApiSchema } from '../utils/openApiSchema.js';
 
 /**
  * Service for generating OpenAPI 3.x specifications from MCP tools
@@ -19,7 +26,61 @@ export interface OpenAPIGenerationOptions {
   includeDisabledTools?: boolean;
   groupFilter?: string;
   serverFilter?: string[];
+  scope?: OpenAPIRouteScope;
 }
+
+export interface OpenAPIRouteScope {
+  serverNames: ReadonlySet<string>;
+  group: IGroup | null;
+  routeName?: string;
+  policy: Awaited<ReturnType<typeof getToolPolicy>>;
+}
+
+const projectScopedOpenAPITools = (
+  scope: OpenAPIRouteScope,
+  serverName: string,
+  tools: Tool[],
+): Tool[] => {
+  if (!scope.serverNames.has(serverName)) return [];
+  const member = scope.group?.servers.find(
+    (entry) => (typeof entry === 'string' ? entry : entry.name) === serverName,
+  );
+  const allowed = typeof member === 'object' ? member.tools : undefined;
+  const projected = filterModelVisibleTools(tools).filter((tool) => {
+    const rawName = normalizeToolNameForServer(serverName, tool.name);
+    return (
+      tool.enabled !== false &&
+      !isReservedStagingName(rawName) &&
+      !isReservedStagingName(tool.name) &&
+      !['search_tools', 'describe_tool', 'call_tool'].includes(tool.name) &&
+      (!Array.isArray(allowed) || allowed.includes(rawName))
+    );
+  });
+  const hosted = RequestContextService.getInstance().getHostedAuthContext();
+  return filterHostedTools(hosted, serverName, projected, getNameSeparator());
+};
+
+export const getScopedOpenAPITools = (
+  scope: OpenAPIRouteScope,
+  serverName: string,
+  tools: Tool[],
+): Tool[] => {
+  const hostedFiltered = projectScopedOpenAPITools(scope, serverName, tools);
+  if (hostedFiltered.length === 0) return [];
+  return scope.policy.filterTools(serverName, hostedFiltered);
+};
+
+export const getScopedOpenAPIToolsAsync = async (
+  scope: OpenAPIRouteScope,
+  serverName: string,
+  tools: Tool[],
+): Promise<Tool[]> => {
+  const hostedFiltered = projectScopedOpenAPITools(scope, serverName, tools);
+  if (hostedFiltered.length === 0) return [];
+  return typeof scope.policy.filterToolsAsync === 'function'
+    ? scope.policy.filterToolsAsync(serverName, hostedFiltered)
+    : scope.policy.filterTools(serverName, hostedFiltered);
+};
 
 /**
  * Convert MCP tool input schema to OpenAPI parameter or request body schema
@@ -41,7 +102,12 @@ function convertToolSchemaToOpenAPI(tool: Tool): {
 
     // For simple tools with only primitive parameters, use query parameters
     const hasComplexTypes = Object.values(properties).some(
-      (prop: any) => prop.type === 'object' || prop.type === 'array' || prop.type === 'string',
+      (prop: any) =>
+        prop.type === 'object' ||
+        prop.type === 'array' ||
+        prop.type === 'string' ||
+        Array.isArray(prop.type) ||
+        ['anyOf', 'oneOf', 'allOf', '$ref'].some((keyword) => prop[keyword] !== undefined),
     );
 
     if (!hasComplexTypes && Object.keys(properties).length <= 10) {
@@ -63,14 +129,16 @@ function convertToolSchemaToOpenAPI(tool: Tool): {
 
       return { parameters };
     } else {
-      // Use request body for complex tools
+      // Use request body for complex tools. The generated document is OpenAPI 3.0, so the
+      // JSON Schema property definitions are converted to their 3.0 form first
+      const definitions = collectDefinitions(schema);
       const requestBody: OpenAPIV3.RequestBodyObject = {
         required: required.length > 0,
         content: {
           'application/json': {
             schema: {
               type: 'object',
-              properties,
+              properties: toOpenApiSchema({ type: 'object', properties }, definitions).properties,
               ...(required.length > 0 && { required }),
             },
           },
@@ -160,7 +228,9 @@ function generateOperationFromTool(tool: Tool, serverName: string): OpenAPIV3.Op
 export async function generateOpenAPISpec(
   options: OpenAPIGenerationOptions = {},
 ): Promise<OpenAPIV3.Document> {
-  const serverInfos = await getServersInfo();
+  const serverInfos = options.scope
+    ? await getServersInfo(undefined, undefined, undefined, options.scope.serverNames)
+    : await getServersInfo();
 
   // Filter servers based on options
   let filteredServers = serverInfos.filter(
@@ -171,10 +241,12 @@ export async function generateOpenAPISpec(
 
   // Apply group filter if specified
   const groupConfig: Map<string, string[] | 'all'> = new Map();
+  let resolvedGroupId: string | undefined;
   if (options.groupFilter) {
     const { getGroupByIdOrName } = await import('./groupService.js');
     const group = await getGroupByIdOrName(options.groupFilter);
     if (group) {
+      resolvedGroupId = group.id;
       // Extract server names and their tool configurations from group
       const groupServerNames: string[] = [];
       for (const server of group.servers) {
@@ -194,6 +266,10 @@ export async function generateOpenAPISpec(
     }
   }
 
+  const legacyPolicy = options.scope
+    ? undefined
+    : await getToolPolicy(undefined, resolvedGroupId, { routeKind: 'openapi_legacy' });
+
   // Collect all tools from filtered servers
   const allTools: Array<{ tool: Tool; serverName: string }> = [];
 
@@ -205,13 +281,17 @@ export async function generateOpenAPISpec(
     );
 
     // Apply group-specific tool filtering if group filter is specified
-    let filteredTools = tools;
+    let filteredTools = options.scope
+      ? await getScopedOpenAPIToolsAsync(options.scope, serverInfo.name, tools)
+      : typeof legacyPolicy!.filterToolsAsync === 'function'
+        ? await legacyPolicy!.filterToolsAsync(serverInfo.name, tools)
+        : legacyPolicy!.filterTools(serverInfo.name, tools);
     if (options.groupFilter && groupConfig.has(serverInfo.name)) {
       const allowedTools = groupConfig.get(serverInfo.name);
       if (allowedTools !== 'all') {
         // Filter tools to only include those specified in the group configuration
         const separator = getNameSeparator();
-        filteredTools = tools.filter(
+        filteredTools = filteredTools.filter(
           (tool) =>
             Array.isArray(allowedTools) &&
             allowedTools.includes(tool.name.replace(serverInfo.name + separator, '')),
@@ -220,7 +300,8 @@ export async function generateOpenAPISpec(
     }
 
     for (const tool of filteredTools) {
-      allTools.push({ tool, serverName: serverInfo.name });
+      // getServersInfo carries the configured hiddenParams on each tool
+      allTools.push({ tool: applyHiddenParams(tool, tool), serverName: serverInfo.name });
     }
   }
 
@@ -230,7 +311,8 @@ export async function generateOpenAPISpec(
 
   for (const { tool, serverName } of allTools) {
     const operation = generateOperationFromTool(tool, serverName);
-    const { requestBody } = convertToolSchemaToOpenAPI(tool);
+    const method = operation.requestBody ? 'post' : 'get';
+    if (options.scope && config.readonly && method === 'post') continue;
 
     // Extract the tool name without server prefix
     // Tool names are in format: serverName + separator + toolName
@@ -242,7 +324,6 @@ export async function generateOpenAPISpec(
     // Create path for the tool with URL-encoded server and tool names
     // This handles cases where names contain slashes (e.g., "com.atlassian/atlassian-mcp-server")
     const pathName = `/tools/${encodeURIComponent(serverName)}/${encodeURIComponent(toolNameOnly)}`;
-    const method = requestBody ? 'post' : 'get';
 
     if (!paths[pathName]) {
       paths[pathName] = {};
@@ -255,8 +336,23 @@ export async function generateOpenAPISpec(
   const systemConfig = await systemConfigDao.get();
   // Get server URL
   const baseUrl =
-    options.serverUrl || resolveInstallBaseUrl(systemConfig, `http://localhost:${config.port}`);
-  const serverUrl = `${baseUrl}${config.basePath}/api`;
+    options.serverUrl ||
+    resolveInstallBaseUrl(
+      systemConfig,
+      options.scope ? undefined : `http://localhost:${config.port}`,
+    ) ||
+    '';
+  const enableGroupNameRoute = systemConfig?.routing?.enableGroupNameRoute ?? true;
+  const legacyGroupRoute =
+    resolvedGroupId && options.groupFilter
+      ? enableGroupNameRoute
+        ? options.groupFilter
+        : resolvedGroupId
+      : undefined;
+  const routeName = options.scope?.routeName ?? legacyGroupRoute;
+  const encodedRoute = routeName ? `/${encodeURIComponent(routeName)}` : '';
+  const serverPath = options.scope ? `/openapi${encodedRoute}` : `/api${encodedRoute}`;
+  const serverUrl = `${baseUrl}${config.basePath}${serverPath}`;
 
   // Generate OpenAPI document
   const openApiDoc: OpenAPIV3.Document = {

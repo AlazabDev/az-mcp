@@ -1,18 +1,22 @@
+import { useBranding } from '@/contexts/BrandingContext';
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { BookOpen, AlertCircle } from 'lucide-react';
+import { BookOpen, AlertCircle, KeyRound } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { getToken } from '../services/authService';
 import { getPublicConfig } from '../services/configService';
 import { createBetterAuthClient, startOidcLogin } from '../services/betterAuthClient';
-import { getBasePath } from '../utils/runtime';
+import { passkeysSupported } from '../services/passkeyService';
+import { getAppRootPath, getBasePath } from '../utils/runtime';
 import ThemeSwitch from '@/components/ui/ThemeSwitch';
 import LanguageSwitch from '@/components/ui/LanguageSwitch';
 import GitHubIcon from '@/components/icons/GitHubIcon';
 import DefaultPasswordWarningModal from '@/components/ui/DefaultPasswordWarningModal';
+import BrandLogo from '@/components/ui/BrandLogo';
 
 type SocialProvider = 'google' | 'github' | 'oidc';
+type AlternativeSignIn = SocialProvider | 'passkey';
 
 const sanitizeReturnUrl = (value: string | null): string | null => {
   if (!value) return null;
@@ -30,11 +34,15 @@ const sanitizeReturnUrl = (value: string | null): string | null => {
 
 const LoginPage: React.FC = () => {
   const { t } = useTranslation();
+  const { dashboardTitle } = useBranding();
+  const [allowRegistration, setAllowRegistration] = useState(false);
+  const [registering, setRegistering] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [socialLoading, setSocialLoading] = useState<SocialProvider | null>(null);
+  const [socialLoading, setSocialLoading] = useState<AlternativeSignIn | null>(null);
   const [socialError, setSocialError] = useState<string | null>(null);
   const [betterAuthBasePath, setBetterAuthBasePath] = useState<string | undefined>(undefined);
   // Set from the public config: only SSO sign-in is offered
@@ -46,7 +54,8 @@ const LoginPage: React.FC = () => {
   });
   const [oidcProviderId, setOidcProviderId] = useState<string>('oidc');
   const [showDefaultPasswordWarning, setShowDefaultPasswordWarning] = useState(false);
-  const { login, auth } = useAuth();
+  const { login, loginWithPasskey, register, auth } = useAuth();
+  const [passkeySupport] = useState(passkeysSupported);
   const location = useLocation();
   const navigate = useNavigate();
   const returnUrl = useMemo(() => {
@@ -73,7 +82,14 @@ const LoginPage: React.FC = () => {
 
   const buildRedirectTarget = useCallback(() => {
     if (!returnUrl) return '/';
-    if (!returnUrl.startsWith('/oauth/authorize')) return returnUrl;
+    const basePath = getBasePath();
+    const authorizePaths = basePath
+      ? ['/oauth/authorize', `${basePath}/oauth/authorize`]
+      : ['/oauth/authorize'];
+    const returnPath = returnUrl.split(/[?#]/, 1)[0];
+    const normalizedReturnPath =
+      returnPath.length > 1 && returnPath.endsWith('/') ? returnPath.slice(0, -1) : returnPath;
+    if (!authorizePaths.includes(normalizedReturnPath)) return returnUrl;
     const token = getToken();
     if (!token) return returnUrl;
     try {
@@ -112,6 +128,7 @@ const LoginPage: React.FC = () => {
   useEffect(() => {
     const loadAuthProviders = async () => {
       const publicConfig = await getPublicConfig();
+      setAllowRegistration(publicConfig.allowRegistration === true);
       const betterAuth = publicConfig.betterAuth;
       if (!betterAuth?.enabled) {
         setSocialProviders({ google: false, github: false, oidc: false });
@@ -140,17 +157,29 @@ const LoginPage: React.FC = () => {
         setLoading(false);
         return;
       }
+      if (registering) {
+        if (password !== confirmPassword) {
+          setError(t('auth.passwordsNotMatch'));
+          return;
+        }
+        if (await register(username, password)) redirectAfterLogin();
+        return;
+      }
       const result = await login(username, password);
       if (result.success) {
         if (result.isUsingDefaultPassword) setShowDefaultPasswordWarning(true);
         else redirectAfterLogin();
       } else {
         const message = result.message;
-        setError(isServerUnavailableError(message) ? t('auth.serverUnavailable') : t('auth.loginFailed'));
+        setError(
+          isServerUnavailableError(message) ? t('auth.serverUnavailable') : t('auth.loginFailed'),
+        );
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : undefined;
-      setError(isServerUnavailableError(message) ? t('auth.serverUnavailable') : t('auth.loginError'));
+      setError(
+        isServerUnavailableError(message) ? t('auth.serverUnavailable') : t('auth.loginError'),
+      );
     } finally {
       setLoading(false);
     }
@@ -163,7 +192,7 @@ const LoginPage: React.FC = () => {
       if (provider === 'oidc') {
         await startOidcLogin({
           providerId: oidcProviderId,
-          callbackURL: returnUrl || '/',
+          callbackURL: returnUrl || getAppRootPath(),
           errorCallbackURL: `${getBasePath()}/login`,
           basePathOverride: betterAuthBasePath,
         });
@@ -173,7 +202,7 @@ const LoginPage: React.FC = () => {
       const client = createBetterAuthClient(betterAuthBasePath);
       await client.signIn.social({
         provider,
-        callbackURL: returnUrl || '/',
+        callbackURL: returnUrl || getAppRootPath(),
         errorCallbackURL: `${getBasePath()}/login`,
       });
     } catch (err) {
@@ -182,6 +211,39 @@ const LoginPage: React.FC = () => {
       setSocialLoading(null);
     }
   };
+
+  const handlePasskeyLogin = async () => {
+    setError(null);
+    setSocialError(null);
+    setSocialLoading('passkey');
+    try {
+      const result = await loginWithPasskey();
+      if (result.success) {
+        redirectAfterLogin();
+        return;
+      }
+      if (result.error === 'cancelled') setSocialError(t('auth.passkeyCancelled'));
+      else if (result.error === 'insecureContext') setSocialError(t('passkeys.insecureContext'));
+      else if (result.error || result.code === 'passkey_login_failed' || !result.message) {
+        setSocialError(t('auth.passkeyLoginFailed'));
+      } else if (isServerUnavailableError(result.message)) {
+        setSocialError(t('auth.serverUnavailable'));
+      } else {
+        // For example a rate limit, or SSO-only sign-in switched on after the page loaded
+        setSocialError(result.message);
+      }
+    } catch {
+      setSocialError(t('auth.passkeyLoginFailed'));
+    } finally {
+      setSocialLoading(null);
+    }
+  };
+
+  const formError = error || (registering ? auth.error : null);
+  // Passkeys belong to local accounts, so they follow the password sign-in policy.
+  const showPasskey = passkeySupport && !passwordLoginDisabled && !registering;
+  const showAlternatives =
+    showPasskey || socialProviders.google || socialProviders.github || socialProviders.oidc;
 
   const handleCloseWarning = () => {
     setShowDefaultPasswordWarning(false);
@@ -193,14 +255,14 @@ const LoginPage: React.FC = () => {
       className="relative min-h-screen w-full overflow-hidden"
       style={{ background: 'var(--hub-bg)', color: 'var(--hub-ink)' }}
     >
-      {/* Top-right controls */}
-      <div className="absolute top-3 right-4 z-20 flex items-center gap-1">
+      {/* Top-end controls (top-right in LTR, top-left in RTL) */}
+      <div className="absolute top-3 end-4 z-20 flex items-center gap-1">
         <a
           href="https://github.com/samanhappy/mcphub"
           target="_blank"
           rel="noopener noreferrer"
           className="hub-icon-btn"
-          aria-label="GitHub Repository"
+          aria-label={t('header.github')}
         >
           <GitHubIcon className="h-4 w-4" />
         </a>
@@ -209,7 +271,7 @@ const LoginPage: React.FC = () => {
           target="_blank"
           rel="noopener noreferrer"
           className="hub-icon-btn"
-          aria-label="Documentation"
+          aria-label={t('header.documentation')}
         >
           <BookOpen className="h-4 w-4" />
         </a>
@@ -242,19 +304,8 @@ const LoginPage: React.FC = () => {
         <div className="w-full space-y-8">
           {/* Brand */}
           <div className="flex flex-col items-center gap-3">
-            <div
-              className="relative grid place-items-center"
-              style={{
-                width: 44,
-                height: 44,
-                borderRadius: 10,
-                background: 'var(--hub-ink)',
-                color: 'var(--hub-bg)',
-              }}
-            >
-              <span className="hub-mono font-semibold" style={{ fontSize: 18 }}>
-                M
-              </span>
+            <div className="relative">
+              <BrandLogo variant="auth" />
               <span
                 className="absolute"
                 style={{
@@ -277,7 +328,7 @@ const LoginPage: React.FC = () => {
                   color: 'var(--hub-ink)',
                 }}
               >
-                {t('app.title')}
+                {dashboardTitle}
               </h1>
               <p className="hub-sub" style={{ marginTop: 4 }}>
                 {t('auth.slogan')}
@@ -327,7 +378,8 @@ const LoginPage: React.FC = () => {
                     id="password"
                     name="password"
                     type="password"
-                    autoComplete="current-password"
+                    autoComplete={registering ? 'new-password' : 'current-password'}
+                    minLength={registering ? 8 : undefined}
                     required
                     className="hub-input"
                     placeholder={t('auth.password')}
@@ -336,8 +388,27 @@ const LoginPage: React.FC = () => {
                   />
                 </div>
 
-                {error && (
-                  <div
+                {registering && (
+                  <div>
+                    <p className="hub-sub mb-3">{t('auth.passwordStrengthHint')}</p>
+                    <label htmlFor="confirmPassword" className="hub-sect block mb-1.5">
+                      {t('auth.confirmPassword')}
+                    </label>
+                    <input
+                      id="confirmPassword"
+                      name="confirmPassword"
+                      type="password"
+                      autoComplete="new-password"
+                      required
+                      className="hub-input"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                {formError && (
+                  <div role="alert"
                     className="flex items-center gap-2"
                     style={{
                       padding: '8px 10px',
@@ -349,7 +420,7 @@ const LoginPage: React.FC = () => {
                     }}
                   >
                     <AlertCircle size={13} className="flex-shrink-0" />
-                    <span>{error}</span>
+                    <span>{formError}</span>
                   </div>
                 )}
 
@@ -359,12 +430,29 @@ const LoginPage: React.FC = () => {
                   className="hub-btn primary w-full justify-center"
                   style={{ height: 34 }}
                 >
-                  {loading ? t('auth.loggingIn') : t('auth.login')}
+                  {loading
+                    ? t('common.loading')
+                    : t(registering ? 'auth.createAccount' : 'auth.login')}
                 </button>
+                {allowRegistration && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    className="hub-btn w-full justify-center"
+                    onClick={() => {
+                      setRegistering(!registering);
+                      setError(null);
+                      setPassword('');
+                      setConfirmPassword('');
+                    }}
+                  >
+                    {t(registering ? 'auth.backToLogin' : 'auth.createAccount')}
+                  </button>
+                )}
               </form>
             )}
 
-            {(socialProviders.google || socialProviders.github || socialProviders.oidc) && (
+            {showAlternatives && (
               <div className={passwordLoginDisabled ? 'space-y-3' : 'mt-5 space-y-3'}>
                 {!passwordLoginDisabled && (
                   <div className="flex items-center gap-3">
@@ -381,6 +469,7 @@ const LoginPage: React.FC = () => {
 
                 {socialError && (
                   <div
+                    role="alert"
                     className="flex items-center gap-2"
                     style={{
                       padding: '8px 10px',
@@ -397,6 +486,20 @@ const LoginPage: React.FC = () => {
                 )}
 
                 <div className="space-y-2">
+                  {showPasskey && (
+                    <button
+                      type="button"
+                      onClick={handlePasskeyLogin}
+                      disabled={socialLoading !== null || loading}
+                      className="hub-btn w-full justify-center"
+                      style={{ height: 34 }}
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      {socialLoading === 'passkey'
+                        ? t('auth.loggingIn')
+                        : t('auth.loginWithPasskey')}
+                    </button>
+                  )}
                   {socialProviders.google && (
                     <button
                       type="button"

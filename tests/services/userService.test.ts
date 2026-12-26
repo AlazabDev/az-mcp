@@ -9,8 +9,20 @@ const mockUpdatePassword = jest.fn();
 const mockDelete = jest.fn();
 const mockFindAdmins = jest.fn();
 const mockDeleteBearerKeysByOwner = jest.fn();
+const mockFindServers = jest.fn();
+const mockUpdateServer = jest.fn();
+const mockUpdateServerVisibility = jest.fn();
+const mockDisconnectStdioServersForUser = jest.fn();
+jest.mock('../../src/services/mcpService.js', () => ({
+  updateServerInfoVisibility: mockUpdateServerVisibility,
+}));
 
 jest.mock('../../src/dao/index.js', () => ({
+  getOAuthApprovalDao: () => ({ deleteByUsername: jest.fn() }),
+  getPasskeyDao: () => ({ deleteByUsername: jest.fn() }),
+  getExternalIdentityDao: () => ({ deleteByUsername: jest.fn() }),
+  getGroupDao: () => ({ findAll: async () => [] }),
+  getServerDao: () => ({ findAll: mockFindServers, update: mockUpdateServer }),
   getUserDao: jest.fn(() => ({
     findByUsername: mockFindByUsername,
     findByEmail: mockFindByEmail,
@@ -27,15 +39,23 @@ jest.mock('../../src/dao/index.js', () => ({
   })),
 }));
 
-import {
-  createNewUser,
-  updateUser,
-  deleteUser,
-} from '../../src/services/userService.js';
+jest.mock('../../src/models/OAuth.js', () => ({ revokeUserTokens: jest.fn() }));
+
+import { userAccessEvents } from '../../src/services/userAccessEvents.js';
+import { createNewUser, updateUser, deleteUser } from '../../src/services/userService.js';
 
 describe('userService', () => {
+  beforeAll(() => {
+    userAccessEvents.on('stdioRevoked', mockDisconnectStdioServersForUser);
+  });
+
+  afterAll(() => {
+    userAccessEvents.off('stdioRevoked', mockDisconnectStdioServersForUser);
+  });
+
   beforeEach(() => {
     jest.clearAllMocks();
+    mockFindServers.mockResolvedValue([]);
   });
 
   // ── createNewUser ────────────────────────────────────────────
@@ -136,6 +156,46 @@ describe('userService', () => {
 
       expect(mockUpdate).toHaveBeenCalledWith('testuser', { email: null });
     });
+
+    it('should update allowStdioInstall and disconnect stdio servers when revoked', async () => {
+      mockFindByUsername
+        .mockResolvedValueOnce({ username: 'alice', isAdmin: false, allowStdioInstall: true })
+        .mockResolvedValueOnce({ username: 'alice', isAdmin: false, allowStdioInstall: false });
+      mockUpdate.mockResolvedValue({ username: 'alice', isAdmin: false, allowStdioInstall: false });
+
+      const result = await updateUser('alice', { allowStdioInstall: false });
+
+      expect(mockUpdate).toHaveBeenCalledWith('alice', { allowStdioInstall: false });
+      expect(mockDisconnectStdioServersForUser).toHaveBeenCalledWith('alice');
+      expect(result?.allowStdioInstall).toBe(false);
+    });
+
+    it('should disconnect stdio servers when demoting an admin without allowStdioInstall', async () => {
+      mockFindAll.mockResolvedValue([
+        { username: 'admin1', isAdmin: true },
+        { username: 'admin2', isAdmin: true },
+      ]);
+      mockFindByUsername
+        .mockResolvedValueOnce({ username: 'admin2', isAdmin: true, allowStdioInstall: false })
+        .mockResolvedValueOnce({ username: 'admin2', isAdmin: false, allowStdioInstall: false });
+      mockUpdate.mockResolvedValue({ username: 'admin2', isAdmin: false, allowStdioInstall: false });
+
+      await updateUser('admin2', { isAdmin: false });
+
+      expect(mockDisconnectStdioServersForUser).toHaveBeenCalledWith('admin2');
+    });
+
+    it('should not disconnect stdio servers when granting allowStdioInstall', async () => {
+      mockFindByUsername
+        .mockResolvedValueOnce({ username: 'alice', isAdmin: false, allowStdioInstall: false })
+        .mockResolvedValueOnce({ username: 'alice', isAdmin: false, allowStdioInstall: true });
+      mockUpdate.mockResolvedValue({ username: 'alice', isAdmin: false, allowStdioInstall: true });
+
+      await updateUser('alice', { allowStdioInstall: true });
+
+      expect(mockUpdate).toHaveBeenCalledWith('alice', { allowStdioInstall: true });
+      expect(mockDisconnectStdioServersForUser).not.toHaveBeenCalled();
+    });
   });
 
   // ── deleteUser ───────────────────────────────────────────────
@@ -154,6 +214,10 @@ describe('userService', () => {
 
       expect(result).toBe(true);
       expect(mockDelete).toHaveBeenCalledWith('user1');
+      expect(mockDisconnectStdioServersForUser).toHaveBeenCalledWith('user1');
+      expect(mockDisconnectStdioServersForUser.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mockDelete.mock.invocationCallOrder[0],
+      );
       expect(mockDeleteBearerKeysByOwner).toHaveBeenCalledWith('user1');
     });
 
@@ -169,4 +233,13 @@ describe('userService', () => {
       expect(mockDelete).not.toHaveBeenCalled();
     });
   });
+});
+
+
+it('keeps user-group sharing when a deleted user is removed from individual shares', async () => {
+  mockFindAll.mockResolvedValue([{ username: 'alice', isAdmin: false }, { username: 'admin', isAdmin: true }]);
+  mockDelete.mockResolvedValue(true);
+  mockFindServers.mockResolvedValue([{ name: 'shared', visibility: 'group', sharedWithUsers: ['alice'], sharedWithUserGroups: ['readers'] }]);
+  expect(await deleteUser('alice')).toBe(true);
+  expect(mockUpdateServerVisibility).toHaveBeenCalledWith('shared', 'group', [], ['readers']);
 });

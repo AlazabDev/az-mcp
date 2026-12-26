@@ -1,11 +1,28 @@
+import {
+  normalizeServerConfigForPersistence,
+  readStoredMetadataUrl,
+  readStoredServerTags,
+  readStoredToolsTags,
+} from './serverConfigPersistence.js';
+import {
+  decryptServerOAuth,
+  encryptServerOAuth,
+  decryptServerSecretRecord,
+  encryptServerSecretRecord,
+} from './serverSecretEncryption.js';
+import { isReplicaMode } from './replicaMode.js';
+import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { toStoredToken } from './bearerKeyToken.js';
+import { assertSmartRoutingSettingsAvailable } from './smartRoutingPath.js';
 import { syncSettingsToDatabase } from './settingsSync.js';
-import { CredentialBindingDaoImpl } from '../dao/CredentialBindingDao.js';
-import { CredentialBindingDaoDbImpl } from '../dao/CredentialBindingDaoDbImpl.js';
-import { loadOriginalSettings } from '../config/index.js';
+import { migrateCredentialBindings } from './credentialBindingMigration.js';
+import { getSettingsPath, loadOriginalSettings } from '../config/index.js';
 import { initializeDatabase } from '../db/connection.js';
 import { setDaoFactory } from '../dao/DaoFactory.js';
 import { DatabaseDaoFactory } from '../dao/DatabaseDaoFactory.js';
 import { UserRepository } from '../db/repositories/UserRepository.js';
+import { UserGroupRepository } from '../db/repositories/UserGroupRepository.js';
 import { ServerRepository } from '../db/repositories/ServerRepository.js';
 import { GroupRepository } from '../db/repositories/GroupRepository.js';
 import { SystemConfigRepository } from '../db/repositories/SystemConfigRepository.js';
@@ -15,7 +32,84 @@ import { OAuthTokenRepository } from '../db/repositories/OAuthTokenRepository.js
 import { BearerKeyRepository } from '../db/repositories/BearerKeyRepository.js';
 import { BuiltinPromptRepository } from '../db/repositories/BuiltinPromptRepository.js';
 import { BuiltinResourceRepository } from '../db/repositories/BuiltinResourceRepository.js';
+import { PasskeyDaoImpl } from '../dao/PasskeyDao.js';
+import { PasskeyDaoDbImpl } from '../dao/PasskeyDaoDbImpl.js';
+import { ExternalIdentityDaoImpl } from '../dao/ExternalIdentityDao.js';
+import { ExternalIdentityDaoDbImpl } from '../dao/ExternalIdentityDaoDbImpl.js';
+import { isAuditTableAvailable } from '../services/auditService.js';
 import { logger } from './logger.js';
+
+/**
+ * Replace usable bearer tokens left in the source settings file with their hashed form
+ * (the format file mode already uses). Never fails the migration: the database copy is done.
+ */
+function scrubSourceFileSecrets(): void {
+  let settingsPath = '';
+  try {
+    settingsPath = getSettingsPath();
+    const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, ''));
+    const routing = raw.systemConfig?.routing;
+    const legacyKey: string = (routing?.bearerAuthKey || '').trim();
+    const hasRawKeys =
+      Array.isArray(raw.bearerKeys) && raw.bearerKeys.some((k: any) => k.token && !k.tokenHash);
+    if (!hasRawKeys && !routing?.bearerAuthKey) return;
+
+    // an existing array (even empty) is authoritative, as in BearerKeyDaoImpl.loadKeysWithMigration()
+    if (Array.isArray(raw.bearerKeys)) {
+      for (const key of raw.bearerKeys) {
+        if (key.token && !key.tokenHash) {
+          Object.assign(key, toStoredToken(key.token));
+          delete key.token;
+        }
+      }
+    } else if (legacyKey) {
+      // same conversion as the file DAO's legacy migration
+      raw.bearerKeys = [
+        {
+          id: randomUUID(),
+          name: 'default',
+          ...toStoredToken(legacyKey),
+          enabled: !!routing.enableBearerAuth,
+          kind: 'system',
+          accessType: 'all',
+          allowedGroups: [],
+          allowedServers: [],
+        },
+      ];
+    }
+    if (routing) routing.bearerAuthKey = '';
+    fs.writeFileSync(settingsPath, JSON.stringify(raw, null, 2), 'utf8');
+    logger.log('  - Replaced plaintext bearer tokens in the source settings file with hashes');
+  } catch (error) {
+    logger.warn(
+      `Migration succeeded, but plaintext bearer tokens may remain in ${settingsPath || 'the settings file'} ` +
+        `(could not rewrite it: ${error instanceof Error ? error.message : error}). Remove them manually.`,
+    );
+  }
+}
+
+/**
+ * Copies the file-mode JWT bearer identity links of the given users into the
+ * database. Throws on any read or write failure, and on a conflicting link: an
+ * existing row is accepted only when it pins the same issuer and subject to the
+ * same user (an earlier, interrupted run), and is never replaced.
+ */
+async function migrateExternalIdentityLinks(usernames: string[]): Promise<void> {
+  const sourceLinks = new ExternalIdentityDaoImpl();
+  const targetLinks = new ExternalIdentityDaoDbImpl();
+  for (const username of usernames) {
+    for (const link of await sourceLinks.findByUsername(username)) {
+      if (await targetLinks.create(link)) {
+        logger.log(`  - Migrated an external identity link for user: ${username}`);
+        continue;
+      }
+      const existing = await targetLinks.findByIssuerSubject(link.issuer, link.subjectHash);
+      if (existing?.username !== link.username) {
+        throw new Error(`Could not migrate the external identity link for user: ${username}`);
+      }
+    }
+  }
+}
 
 /**
  * Migrate from file-based configuration to database
@@ -28,9 +122,15 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
     await initializeDatabase();
     logger.log('Database connection established');
 
+    // Validate/import credentials before any configuration writes.
+    await migrateCredentialBindings();
+
     // Load current settings from file
-    const settings = loadOriginalSettings(process.env.MCPHUB_SETTINGS_SYNC !== 'upsert');
+    const settings = loadOriginalSettings(
+      !['upsert', 'prune'].includes(process.env.MCPHUB_SETTINGS_SYNC ?? ''),
+    );
     logger.log('Loaded settings from file');
+    if (seedServersAndGroups) assertSmartRoutingSettingsAvailable(settings);
 
     // Create repositories
     const userRepo = new UserRepository();
@@ -43,24 +143,97 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
     const bearerKeyRepo = new BearerKeyRepository();
     const builtinPromptRepo = new BuiltinPromptRepository();
     const builtinResourceRepo = new BuiltinResourceRepository();
+    const userGroupRepo = new UserGroupRepository();
+
+    // Users that do not exist in the database yet; they and their identity links
+    // are migrated, an existing account keeps only its own data.
+    const usersToCreate: NonNullable<typeof settings.users> = [];
+    for (const user of settings.users ?? []) {
+      if (!(await userRepo.exists(user.username))) usersToCreate.push(user);
+    }
+
+    // Migrate the pinned JWT bearer identity links before the users they belong
+    // to. Without them the next exchange would re-link by email, so a different
+    // subject could claim an account that was already pinned. Any failure aborts
+    // the migration while the database still has no users, so the next start
+    // runs it again instead of skipping it. Links reference users by name only.
+    if (usersToCreate.length > 0) {
+      await migrateExternalIdentityLinks(usersToCreate.map((user) => user.username));
+    }
 
     // Migrate users
+    const createdUsernames = new Set<string>();
     if (settings.users && settings.users.length > 0) {
       logger.log(`Migrating ${settings.users.length} users...`);
       for (const user of settings.users) {
-        const exists = await userRepo.exists(user.username);
-        if (!exists) {
+        if (usersToCreate.includes(user)) {
           await userRepo.create({
             username: user.username,
             password: user.password,
             isAdmin: user.isAdmin || false,
+            allowStdioInstall: user.allowStdioInstall ?? false,
             email: user.email ?? null,
             ssoUserId: (user as any).ssoUserId ?? null,
+            disabled: user.disabled ?? false,
+            suspendedAt: user.suspendedAt,
+            userGroups: user.userGroups,
           });
+          createdUsernames.add(user.username);
           logger.log(`  - Created user: ${user.username}`);
         } else {
           logger.log(`  - User already exists: ${user.username}`);
         }
+      }
+    }
+
+    // Migrate first-class user groups and memberships
+    const migratedGroupIdByOldId = new Map<string, string>();
+    if (settings.userGroups && settings.userGroups.length > 0) {
+      logger.log(`Migrating ${settings.userGroups.length} user groups...`);
+      for (const group of settings.userGroups) {
+        const name = typeof group.name === 'string' ? group.name.trim() : '';
+        if (!name) continue;
+        // Startup sync creates declared groups in its own transaction. Seed only those that
+        // exported membership rows point at by ID, so a failed sync leaves none behind.
+        if (
+          !seedServersAndGroups &&
+          !settings.userGroupMemberships?.some((membership) => membership.groupId === group.id)
+        )
+          continue;
+        const existingByName = await userGroupRepo.findByName(name);
+        if (existingByName) {
+          migratedGroupIdByOldId.set(group.id, existingByName.id);
+        } else {
+          const created = await userGroupRepo.create({
+            id: group.id,
+            name,
+            description: group.description ?? null,
+          });
+          migratedGroupIdByOldId.set(group.id, created.id);
+        }
+      }
+    }
+    if (settings.userGroupMemberships && settings.userGroupMemberships.length > 0) {
+      const groupedByGroupAndSource = new Map<string, { groupId: string; source: string; usernames: string[]; grantedBy?: string }>();
+      for (const membership of settings.userGroupMemberships) {
+        const resolvedGroupId = migratedGroupIdByOldId.get(membership.groupId) ?? membership.groupId;
+        const key = `${resolvedGroupId}\0${membership.source}`;
+        const bucket = groupedByGroupAndSource.get(key) ?? {
+          groupId: resolvedGroupId,
+          source: membership.source,
+          usernames: [],
+          grantedBy: membership.grantedBy,
+        };
+        bucket.usernames.push(membership.username);
+        groupedByGroupAndSource.set(key, bucket);
+      }
+      for (const bucket of groupedByGroupAndSource.values()) {
+        await userGroupRepo.setMembershipsForGroupBySource(
+          bucket.groupId,
+          bucket.source,
+          bucket.usernames,
+          bucket.grantedBy,
+        );
       }
     }
 
@@ -84,43 +257,74 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
               : {}),
           };
 
+          // Validate trust on the way into the DB: a hand-edited JSON file must
+          // not persist an adapter-less shared declaration or a staged tool.
+          // The metadata links go through readStoredMetadataUrl for the same
+          // reason tags do: one hand-edited bad URL must not abort the seed
+          // after users were already written, which would leave every server
+          // that sorts after it missing on the next startup.
+          const normalized = normalizeServerConfigForPersistence({
+            ...config,
+            tags: readStoredServerTags(name, config.tags),
+            tools: readStoredToolsTags(name, config.tools),
+            repositoryUrl:
+              config.repositoryUrl === undefined
+                ? undefined
+                : readStoredMetadataUrl(name, 'repositoryUrl', config.repositoryUrl),
+            documentationUrl:
+              config.documentationUrl === undefined
+                ? undefined
+                : readStoredMetadataUrl(
+                    name,
+                    'documentationUrl',
+                    config.documentationUrl,
+                  ),
+            type: config.type ?? (config.url ? 'sse' : 'stdio'),
+          });
           await serverRepo.create({
+            id: config.id ?? randomUUID(),
             name,
             type: config.type,
             description: config.description,
+            tags: normalized.tags,
+            repositoryUrl: normalized.repositoryUrl,
+            documentationUrl: normalized.documentationUrl,
             url: config.url,
             command: config.command,
+            requiresStdioOwnerGrant: config.requiresStdioOwnerGrant === true,
             args: config.args,
-            env: config.env,
-            headers: config.headers,
+            env: encryptServerSecretRecord('env', decryptServerSecretRecord('env', config.env)),
+            headers: encryptServerSecretRecord(
+              'headers',
+              decryptServerSecretRecord('headers', config.headers),
+            ),
             enabled: config.enabled !== undefined ? config.enabled : true,
             owner: config.owner,
             visibility: config.visibility ?? 'private',
+            sharedWithUserGroups: config.sharedWithUserGroups,
             sharedWithUsers: config.sharedWithUsers,
             enableKeepAlive: config.enableKeepAlive,
+            protocolNegotiation: config.protocolNegotiation,
             keepAliveInterval: config.keepAliveInterval,
-            tools: config.tools,
+            tools: normalized.tools,
+            staging: normalized.staging,
             prompts: config.prompts,
             resources: config.resources,
             options: Object.keys(options).length > 0 ? options : config.options,
-            oauth: config.oauth,
+            oauth: encryptServerOAuth(decryptServerOAuth(config.oauth)),
             openapi: config.openapi,
+            graphql: config.graphql,
             passthroughHeaders: config.passthroughHeaders,
+            proxySkills: config.proxySkills,
             perSessionClient: config.perSessionClient,
             credentialTemplate: config.credentialTemplate,
+            visibleValues: normalized.visibleValues,
           });
           logger.log(`  - Created server: ${name}`);
         } else {
           logger.log(`  - Server already exists: ${name}`);
         }
       }
-    }
-
-    // Ciphertext is portable between persistence backends; the encryption key stays external.
-    const credentialDao = new CredentialBindingDaoDbImpl();
-    for (const binding of new CredentialBindingDaoImpl().readAll()) {
-      if (!(await credentialDao.get(binding.serverName, binding.username)))
-        await credentialDao.save(binding);
     }
 
     // Migrate groups
@@ -132,9 +336,13 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
           await groupRepo.create({
             name: group.name,
             description: group.description,
+            instructions: group.instructions,
+            skillsDelivery: group.skillsDelivery,
+            pluginName: group.pluginName,
             servers: Array.isArray(group.servers) ? group.servers : [],
             owner: group.owner,
             visibility: group.visibility,
+            sharedWithUserGroups: group.sharedWithUserGroups,
             sharedWithUsers: group.sharedWithUsers,
           });
           logger.log(`  - Created group: ${group.name}`);
@@ -148,18 +356,25 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
     if (settings.systemConfig) {
       logger.log('Migrating system configuration...');
       const systemConfig = {
+        dashboardName: settings.systemConfig.dashboardName,
+        normalizeToolNames: settings.systemConfig.normalizeToolNames,
+        // With settings sync, syncSettingsToDatabase validates and writes toolPolicies
+        ...(seedServersAndGroups ? { toolPolicies: settings.systemConfig.toolPolicies } : {}),
         network: settings.systemConfig.network || {},
-        routing: settings.systemConfig.routing || {},
+        // the legacy bearerAuthKey is migrated to a hashed bearer key below
+        routing: { ...settings.systemConfig.routing, bearerAuthKey: '' },
         install: settings.systemConfig.install || {},
         smartRouting: settings.systemConfig.smartRouting || {},
         toolResultCompression: settings.systemConfig.toolResultCompression || {},
-        mcpRouter: settings.systemConfig.mcpRouter || {},
         nameSeparator: settings.systemConfig.nameSeparator,
         oauth: settings.systemConfig.oauth || {},
         oauthServer: settings.systemConfig.oauthServer || {},
         auth: settings.systemConfig.auth || {},
         enableSessionRebuild: settings.systemConfig.enableSessionRebuild,
         discovery: settings.systemConfig.discovery || {},
+        activityLog: settings.systemConfig.activityLog || {},
+        fileStaging: settings.systemConfig.fileStaging,
+        adminMcp: settings.systemConfig.adminMcp,
       };
       await systemConfigRepo.update(systemConfig);
       logger.log('  - System configuration updated');
@@ -168,18 +383,24 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
     // Migrate bearer auth keys
     logger.log('Migrating bearer authentication keys...');
 
-    // Prefer explicit bearerKeys if present in settings
-    if (Array.isArray(settings.bearerKeys) && settings.bearerKeys.length > 0) {
+    // An existing bearerKeys array (even empty) is authoritative, as in BearerKeyDaoImpl.loadKeysWithMigration()
+    if (Array.isArray(settings.bearerKeys)) {
       for (const key of settings.bearerKeys) {
         await bearerKeyRepo.create({
           name: key.name,
-          token: key.token,
-          enabled: key.enabled,
+          // Keys created by a hashing-aware version only carry tokenHash/tokenPrefix
+          ...(key.tokenHash
+            ? { tokenHash: key.tokenHash, tokenPrefix: key.tokenPrefix }
+            : { token: key.token }),
+          enabled: key.enabled === true,
           kind: key.kind ?? 'system',
           owner: key.owner,
           accessType: key.accessType,
           allowedGroups: key.allowedGroups ?? [],
           allowedServers: key.allowedServers ?? [],
+          excludedGroups: key.excludedGroups ?? [],
+          excludedServers: key.excludedServers ?? [],
+          ...(key.expiresAt ? { expiresAt: new Date(key.expiresAt) } : {}),
         } as any);
         logger.log(`  - Migrated bearer key: ${key.name} (${key.id ?? 'no-id'})`);
       }
@@ -266,14 +487,28 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
               ? new Date(token.refreshTokenExpiresAt)
               : undefined,
             scope: token.scope,
+            resource: token.resource,
             clientId: token.clientId,
             username: token.username,
+            sessionVersion: token.sessionVersion,
+            approvalId: token.approvalId,
           });
           logger.log(`  - Created OAuth token for client: ${token.clientId}`);
         } else {
           logger.log(`  - OAuth token already exists: ${token.accessToken.substring(0, 8)}...`);
         }
       }
+    }
+
+    async function migratedPublicationGroups(ids?: string[] | null) {
+      if (ids == null) return null;
+      const mapped = [];
+      for (const id of ids) {
+        const source = settings.groups?.find((group) => group.id === id);
+        const target = source && (await groupRepo.findByName(source.name));
+        if (target) mapped.push(target.id);
+      }
+      return mapped;
     }
 
     // Migrate built-in prompts
@@ -288,6 +523,7 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
             description: prompt.description,
             template: prompt.template,
             arguments: prompt.arguments,
+            groupIds: await migratedPublicationGroups(prompt.groupIds),
             enabled: prompt.enabled !== false,
           } as any);
           logger.log(`  - Created built-in prompt: ${prompt.name}`);
@@ -309,6 +545,7 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
             description: resource.description,
             mimeType: resource.mimeType,
             content: resource.content,
+            groupIds: await migratedPublicationGroups(resource.groupIds),
             enabled: resource.enabled !== false,
           } as any);
           logger.log(`  - Created built-in resource: ${resource.uri}`);
@@ -317,6 +554,31 @@ export async function migrateToDatabase(seedServersAndGroups = true): Promise<bo
         }
       }
     }
+
+    // Migrate passkeys of the users created above from the file-mode sidecar store;
+    // an account that already existed in the database keeps only its own passkeys.
+    // A damaged store must not block the migration: users can add passkeys again.
+    if (createdUsernames.size > 0) {
+      try {
+        const sourcePasskeys = new PasskeyDaoImpl();
+        const targetPasskeys = new PasskeyDaoDbImpl();
+        for (const username of createdUsernames) {
+          for (const passkey of await sourcePasskeys.findByUsername(username)) {
+            if (!(await targetPasskeys.findByCredentialId(passkey.credentialId))) {
+              await targetPasskeys.save(passkey);
+              logger.log(`  - Migrated a passkey for user: ${username}`);
+            }
+          }
+        }
+      } catch (error) {
+        logger.warn(
+          'Skipped passkey migration; affected users must register their passkeys again',
+          error,
+        );
+      }
+    }
+
+    scrubSourceFileSecrets();
 
     logger.log('✅ Migration completed successfully');
     return true;
@@ -349,14 +611,20 @@ export async function initializeDatabaseMode(): Promise<boolean> {
 
     const userCount = await userRepo.count();
 
+    if (isReplicaMode() && userCount === 0)
+      throw new Error('Replica database is not seeded; run db:setup before starting replicas');
+
     if (userCount === 0) {
       logger.log('No users found in database, running migration...');
-      const migrated = await migrateToDatabase(process.env.MCPHUB_SETTINGS_SYNC !== 'upsert');
+      const migrated = await migrateToDatabase(
+        !['upsert', 'prune'].includes(process.env.MCPHUB_SETTINGS_SYNC ?? ''),
+      );
       if (!migrated) {
         throw new Error('Migration failed');
       }
     } else {
-      logger.log(`Database already contains ${userCount} users, skipping migration`);
+      logger.log(`Database already contains ${userCount} users, skipping configuration migration`);
+      await migrateCredentialBindings();
 
       // One-time migration for legacy bearer auth config stored inside DB routing settings.
       // If bearerKeys table already has data, do nothing.
@@ -381,6 +649,7 @@ export async function initializeDatabaseMode(): Promise<boolean> {
             allowedGroups: [],
             allowedServers: [],
           } as any);
+          await systemConfigRepo.updateSection('routing', { ...routing, bearerAuthKey: '' });
           logger.log(
             `  - Migrated legacy DB routing bearer auth config to key: default (enabled=${enableBearerAuth})`,
           );
@@ -391,6 +660,9 @@ export async function initializeDatabaseMode(): Promise<boolean> {
     }
 
     await syncSettingsToDatabase();
+    if (typeof isAuditTableAvailable === 'function') {
+      await isAuditTableAvailable();
+    }
 
     logger.log('✅ Database mode initialized successfully');
     return true;

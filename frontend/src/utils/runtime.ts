@@ -28,6 +28,11 @@ export const getBasePath = (): string => {
 };
 
 /**
+ * Get the path of the dashboard root, for redirects the browser resolves against the origin
+ */
+export const getAppRootPath = (): string => `${getBasePath()}/`;
+
+/**
  * Get the API base URL including base path and /api prefix
  */
 export const getApiBaseUrl = (): string => {
@@ -103,3 +108,5 @@ export const loadRuntimeConfig = async (): Promise<RuntimeConfig> => {
     };
   }
 };
+
+export const getSmartRoutingPath = (): string => getRuntimeConfig().smartRoutingPath || '$smart';

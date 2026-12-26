@@ -8,6 +8,7 @@ import {
   findUserByUsername,
 } from '../models/User.js';
 import { ForwardAuthConfig, ForwardAuthMode, IUser, SystemConfig } from '../types/index.js';
+import type { VerifiedActor } from './authorization/types.js';
 import {
   normalizeOptionalString,
   normalizeStringArray,
@@ -15,6 +16,7 @@ import {
   resolveStringArraySetting,
   resolveStringSetting,
 } from '../utils/settingResolvers.js';
+import { resolveForwardAuthTokenHeaderName } from '../utils/bearerAuth.js';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -39,6 +41,8 @@ const DEFAULT_USERNAME_CLAIM = 'preferred_username';
 const DEFAULT_EMAIL_CLAIM = 'email';
 const CLOCK_TOLERANCE_SECONDS = 30;
 const MAX_USERNAME_LENGTH = 255;
+// RFC 9110 field-name: one or more token characters.
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 // Only asymmetric algorithms are meaningful with a remote JWKS. HS* and `none`
 // are never accepted, whatever the configuration says.
@@ -62,6 +66,7 @@ export interface ForwardAuthRuntimeConfig {
   issuer?: string;
   audience: string[];
   algorithms: string[];
+  tokenHeader?: string;
   usernameClaim: string;
   emailClaim: string;
   autoCreate: boolean;
@@ -70,7 +75,7 @@ export interface ForwardAuthRuntimeConfig {
 export type ForwardAuthResult =
   | { status: 'skipped' }
   | { status: 'rejected'; reason: string }
-  | { status: 'authenticated'; user: IUser };
+  | { status: 'authenticated'; user: IUser; actor?: VerifiedActor };
 
 const reportedConfigErrors = new Set<string>();
 
@@ -133,6 +138,7 @@ export const resolveForwardAuthRuntimeConfig = (
     DEFAULT_ALGORITHMS,
   );
   const algorithms = configuredAlgorithms.filter((alg) => ASYMMETRIC_ALGORITHMS.has(alg));
+  const tokenHeader = resolveForwardAuthTokenHeaderName(systemConfig);
   const usernameClaim =
     resolveStringSetting(
       process.env.FORWARD_AUTH_USERNAME_CLAIM,
@@ -173,6 +179,9 @@ export const resolveForwardAuthRuntimeConfig = (
         `jwks.algorithms must list only asymmetric algorithms (${[...ASYMMETRIC_ALGORITHMS].join(', ')})`,
       );
       enabled = false;
+    } else if (tokenHeader && !HEADER_NAME_PATTERN.test(tokenHeader)) {
+      reportConfigError('jwks.tokenHeader must be a valid HTTP header name');
+      enabled = false;
     }
   }
 
@@ -183,6 +192,7 @@ export const resolveForwardAuthRuntimeConfig = (
     issuer,
     audience,
     algorithms,
+    tokenHeader,
     usernameClaim,
     emailClaim,
     autoCreate,
@@ -215,6 +225,49 @@ const readStringClaim = (payload: JWTPayload, claim: string): string | undefined
   return typeof value === 'string' && value.trim() ? value : undefined;
 };
 
+const readScopeClaim = (payload: JWTPayload): string[] | undefined => {
+  const rawScope = payload.scope;
+  if (typeof rawScope === 'string') {
+    const scopes = rawScope
+      .split(/\s+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    return scopes.length > 0 ? scopes : undefined;
+  }
+  const rawScp = payload.scp;
+  if (typeof rawScp === 'string') {
+    const scopes = rawScp
+      .split(/\s+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    return scopes.length > 0 ? scopes : undefined;
+  }
+  if (Array.isArray(rawScp)) {
+    const scopes = rawScp
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+    return scopes.length > 0 ? scopes : undefined;
+  }
+  return undefined;
+};
+
+export const extractVerifiedActorFromJwt = (
+  payload: JWTPayload,
+  issuer?: string,
+): VerifiedActor | undefined => {
+  const clientId = readStringClaim(payload, 'azp') ?? readStringClaim(payload, 'client_id');
+  if (!clientId) {
+    return undefined;
+  }
+  const scopes = readScopeClaim(payload);
+  return {
+    type: 'oidc_client',
+    id: clientId,
+    ...(issuer ? { issuer } : {}),
+    ...(scopes ? { scopes } : {}),
+  };
+};
+
 export const buildForwardAuthSsoUserId = (issuer: string, subject: string): string =>
   `${FORWARD_AUTH_SSO_PREFIX}${crypto
     .createHash('sha256')
@@ -234,11 +287,19 @@ const resolveForwardAuthUser = async (
     return { status: 'rejected', reason: 'token has no usable sub claim' };
   }
 
+  const authenticateBoundUser = (user: IUser): ForwardAuthResult => {
+    if (
+      user.disabled ||
+      (user.suspendedAt &&
+        !(typeof payload.iat === 'number' && payload.iat * 1000 > Date.parse(user.suspendedAt)))
+    ) {
+      return { status: 'rejected', reason: 'user session is no longer valid' };
+    }
+    return { status: 'authenticated', user };
+  };
   const ssoUserId = buildForwardAuthSsoUserId(config.issuer, subject);
   const boundUser = await findUserBySsoUserId(ssoUserId);
-  if (boundUser) {
-    return { status: 'authenticated', user: boundUser };
-  }
+  if (boundUser) return authenticateBoundUser(boundUser);
 
   if (!config.autoCreate) {
     return {
@@ -284,9 +345,7 @@ const resolveForwardAuthUser = async (
 
   // A concurrent request for the same identity may have created the user first.
   const racedUser = await findUserBySsoUserId(ssoUserId);
-  if (racedUser) {
-    return { status: 'authenticated', user: racedUser };
-  }
+  if (racedUser) return authenticateBoundUser(racedUser);
   return { status: 'rejected', reason: `could not create local user "${username}"` };
 };
 
@@ -302,6 +361,31 @@ const describeVerificationError = (error: unknown): string => {
   return error instanceof Error ? error.message : 'verification failed';
 };
 
+const claimsConfiguredIssuer = (
+  token: string,
+  config: ForwardAuthRuntimeConfig,
+): config is ForwardAuthRuntimeConfig & { jwksUri: string; issuer: string } => {
+  if (!config.enabled || !config.jwksUri || !config.issuer) {
+    return false;
+  }
+  try {
+    return decodeJwt(token).iss === config.issuer;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Whether forward auth owns this token: it then either authenticates or
+ * rejects it, and other methods are never tried. The signature is not checked.
+ */
+export const isForwardAuthToken = (
+  token: string | null | undefined,
+  systemConfig?: SystemConfig | null,
+): boolean =>
+  Boolean(token) &&
+  claimsConfiguredIssuer(token as string, resolveForwardAuthRuntimeConfig(systemConfig));
+
 /**
  * Authenticate a bearer token as a forward-auth JWT.
  *
@@ -313,23 +397,14 @@ const describeVerificationError = (error: unknown): string => {
 export const authenticateForwardAuthToken = async (
   token: string | null | undefined,
   systemConfig?: SystemConfig | null,
+  onVerified?: (payload: JWTPayload, token: string) => void,
 ): Promise<ForwardAuthResult> => {
   if (!token) {
     return { status: 'skipped' };
   }
 
   const config = resolveForwardAuthRuntimeConfig(systemConfig);
-  if (!config.enabled || !config.jwksUri || !config.issuer) {
-    return { status: 'skipped' };
-  }
-
-  let unverifiedIssuer: string | undefined;
-  try {
-    unverifiedIssuer = decodeJwt(token).iss;
-  } catch {
-    return { status: 'skipped' };
-  }
-  if (unverifiedIssuer !== config.issuer) {
+  if (!claimsConfiguredIssuer(token, config)) {
     return { status: 'skipped' };
   }
 
@@ -352,6 +427,19 @@ export const authenticateForwardAuthToken = async (
     const result = await resolveForwardAuthUser(payload, config);
     if (result.status === 'rejected') {
       logger.warn(`Forward auth rejected token: ${result.reason}`);
+      return result;
+    }
+    if (result.status === 'authenticated') {
+      if (onVerified) {
+        try {
+          onVerified(payload, token);
+        } catch {
+          logger.warn('Forward auth verified-token consumer failed');
+          return { status: 'rejected', reason: 'verified token consumer failed' };
+        }
+      }
+      const actor = extractVerifiedActorFromJwt(payload, config.issuer);
+      return actor ? { ...result, actor } : result;
     }
     return result;
   } catch (error) {

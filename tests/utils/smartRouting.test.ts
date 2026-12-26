@@ -7,10 +7,12 @@ jest.mock('../../src/dao/DaoFactory.js', () => ({
 
 import {
   getSmartRoutingConfig,
+  persistedEmbeddingModel,
   parseFullSchemaTopN,
   parseSimilarityThreshold,
   parseToolDefinitionFields,
 } from '../../src/utils/smartRouting.js';
+import { normalizeEmbeddingProvider } from '../../src/utils/embeddingProvider.js';
 
 // List of every smart-routing-related env var this suite manipulates. We delete
 // them all in beforeEach so global setup (tests/setup.ts sets DB_URL, etc.) does
@@ -21,6 +23,8 @@ const SMART_ROUTING_ENV_VARS = [
   'DB_URL',
   'SMART_ROUTING_BASE_PACING_DELAY_MS',
   'SMART_ROUTING_EMBEDDING_PROVIDER',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
   'SMART_ROUTING_EMBEDDING_ENCODING_FORMAT',
   'EMBEDDING_DIMENSIONS',
   'EMBEDDING_DIMENSIONS_API_PASSTHROUGH',
@@ -41,9 +45,33 @@ const SMART_ROUTING_ENV_VARS = [
   'SMART_ROUTING_FULL_SCHEMA_TOP_N',
   'SMART_ROUTING_TOOL_DEFINITION_FIELDS',
   'EMBEDDING_MAX_TOKENS',
+  'SMART_ROUTING_CODE_MODE_MAX_TOOL_CALLS',
+  'SMART_ROUTING_CODE_MODE_MAX_SEARCH_CALLS',
 ];
 
 describe('smartRouting config resolution', () => {
+  it.each([
+    ['google_gemini', 'google_gemini'],
+    [' AZURE ', 'azure_openai'],
+    ['azure_openai', 'azure_openai'],
+    ['unexpected', 'openai'],
+    [undefined, 'openai'],
+  ])('normalizes provider %s to %s', (input, expected) => {
+    expect(normalizeEmbeddingProvider(input)).toBe(expected);
+  });
+  it('resolves Google Cloud settings and their embedding index identity', async () => {
+    process.env.SMART_ROUTING_EMBEDDING_PROVIDER = 'google_gemini';
+    process.env.GOOGLE_CLOUD_PROJECT = 'project-123';
+    process.env.GOOGLE_CLOUD_LOCATION = 'us-central1';
+    const config = await getSmartRoutingConfig();
+    expect(config.embeddingProvider).toBe('google_gemini');
+    expect(config.googleCloudProject).toBe('project-123');
+    expect(config.googleCloudLocation).toBe('us-central1');
+    expect(persistedEmbeddingModel(config)).toBe(
+      'google_gemini:project-123:us-central1:text-embedding-3-small:default',
+    );
+  });
+
   const originalEnv = process.env;
 
   beforeEach(() => {
@@ -303,6 +331,8 @@ describe('smartRouting config resolution', () => {
         enabled: false,
         dbUrl: '',
         basePacingDelayMs: 0,
+        googleCloudProject: '',
+        googleCloudLocation: 'us-central1',
         embeddingProvider: 'openai',
         embeddingEncodingFormat: 'auto',
         embeddingDimensions: undefined,
@@ -323,6 +353,20 @@ describe('smartRouting config resolution', () => {
         similarityThreshold: undefined,
         fullSchemaTopN: undefined,
         toolDefinitionFields: ['title', 'annotations'],
+        codeMode: {
+          enabled: false,
+          readOnlyVariantEnabled: true,
+          timeoutMs: 55000,
+          cpuTimeoutMs: 5000,
+          memoryLimitMb: 32,
+          maxToolCalls: 50,
+          maxSearchCalls: 10,
+          maxSourceBytes: 32768,
+          maxLogBytes: 16384,
+          maxToolResultBytes: 524288,
+          maxOutputBytes: 65536,
+          maxConcurrentRuns: 8,
+        },
         envOverriddenFields: [],
       });
     });
@@ -500,6 +544,42 @@ describe('smartRouting config resolution', () => {
         process.env.EMBEDDING_MAX_TOKENS = 'nope';
         const config = await getSmartRoutingConfig();
         expect(config.embeddingMaxTokens).toBeUndefined();
+      });
+    });
+
+    describe('codeMode.maxSearchCalls', () => {
+      it("parses env '25' → 25, independent of maxToolCalls", async () => {
+        process.env.SMART_ROUTING_CODE_MODE_MAX_SEARCH_CALLS = '25';
+        const config = await getSmartRoutingConfig();
+        expect(config.codeMode.maxSearchCalls).toBe(25);
+        expect(config.codeMode.maxToolCalls).toBe(50);
+        expect(config.envOverriddenFields).toContainEqual({
+          field: 'codeMode.maxSearchCalls',
+          envVar: 'SMART_ROUTING_CODE_MODE_MAX_SEARCH_CALLS',
+        });
+      });
+
+      it('accepts the 1 and 100 bounds', async () => {
+        process.env.SMART_ROUTING_CODE_MODE_MAX_SEARCH_CALLS = '1';
+        expect((await getSmartRoutingConfig()).codeMode.maxSearchCalls).toBe(1);
+        process.env.SMART_ROUTING_CODE_MODE_MAX_SEARCH_CALLS = '100';
+        expect((await getSmartRoutingConfig()).codeMode.maxSearchCalls).toBe(100);
+      });
+
+      it.each(['0', '101', '2.5', 'many'])(
+        "ignores out-of-range or non-integer env '%s' and falls back to settings",
+        async (raw) => {
+          process.env.SMART_ROUTING_CODE_MODE_MAX_SEARCH_CALLS = raw;
+          mockGet.mockResolvedValue({ smartRouting: { codeMode: { maxSearchCalls: 7 } } });
+          const config = await getSmartRoutingConfig();
+          expect(config.codeMode.maxSearchCalls).toBe(7);
+        },
+      );
+
+      it('falls back to the default of 10 when neither env nor settings is valid', async () => {
+        mockGet.mockResolvedValue({ smartRouting: { codeMode: { maxSearchCalls: 500 } } });
+        const config = await getSmartRoutingConfig();
+        expect(config.codeMode.maxSearchCalls).toBe(10);
       });
     });
 

@@ -1,9 +1,21 @@
-import express from 'express';
+import express, { type Response } from 'express';
 import { jest } from '@jest/globals';
+import request from 'supertest';
 
 const routeHandler = jest.fn();
+const auditRouteHandler = jest.fn((_req: unknown, res: Response): void => {
+  res.status(200).json({ ok: true });
+});
 const uploadMiddleware = jest.fn();
 const authMiddleware = jest.fn((_req, _res, next) => next());
+const dashboardToolCallHandler = jest.fn((_req: unknown, res: Response): void => {
+  res.json({ success: true, route: 'dashboard' });
+});
+const openApiToolHandler = jest.fn((_req: unknown, res: Response): void => {
+  res.json({ route: 'openapi' });
+});
+
+jest.mock('../../src/controllers/personalOAuthController.js', () => ({ managePersonalOAuth: routeHandler }));
 
 jest.mock('../../src/controllers/serverController.js', () => ({
   getAllServers: routeHandler,
@@ -13,16 +25,24 @@ jest.mock('../../src/controllers/serverController.js', () => ({
   createServer: routeHandler,
   batchCreateServers: routeHandler,
   previewOpenApiToolStatsHandler: routeHandler,
+  previewGraphQLToolStatsHandler: routeHandler,
   updateServer: routeHandler,
   deleteServer: routeHandler,
   toggleServer: routeHandler,
+  updateToolFileStaging: routeHandler,
+  updateServerStaging: routeHandler,
   reloadServer: routeHandler,
   reinstallServerHandler: routeHandler,
   disconnectServerOAuth: routeHandler,
+  authorizeServerOAuth: routeHandler,
   clearCache: routeHandler,
   toggleTool: routeHandler,
+  batchToggleTools: routeHandler,
   updateToolDescription: routeHandler,
   resetToolDescription: routeHandler,
+  updateToolHiddenParams: routeHandler,
+  updateToolTags: routeHandler,
+  updateToolResultCompression: routeHandler,
   togglePrompt: routeHandler,
   updatePromptDescription: routeHandler,
   resetPromptDescription: routeHandler,
@@ -59,6 +79,7 @@ jest.mock('../../src/controllers/userController.js', () => ({
 }));
 
 jest.mock('../../src/controllers/marketController.js', () => ({
+  getHostedMarketCatalog: routeHandler,
   getAllMarketServers: routeHandler,
   getMarketServer: routeHandler,
   getAllMarketCategories: routeHandler,
@@ -66,18 +87,6 @@ jest.mock('../../src/controllers/marketController.js', () => ({
   searchMarketServersByQuery: routeHandler,
   getMarketServersByCategory: routeHandler,
   getMarketServersByTag: routeHandler,
-}));
-
-jest.mock('../../src/controllers/cloudController.js', () => ({
-  getAllCloudServers: routeHandler,
-  getCloudServer: routeHandler,
-  getAllCloudCategories: routeHandler,
-  getAllCloudTags: routeHandler,
-  searchCloudServersByQuery: routeHandler,
-  getCloudServersByCategory: routeHandler,
-  getCloudServersByTag: routeHandler,
-  getCloudServerToolsList: routeHandler,
-  callCloudTool: routeHandler,
 }));
 
 jest.mock('../../src/controllers/registryController.js', () => ({
@@ -106,7 +115,7 @@ jest.mock('../../src/controllers/configController.js', () => ({
 }));
 
 jest.mock('../../src/controllers/toolController.js', () => ({
-  callTool: routeHandler,
+  callTool: dashboardToolCallHandler,
 }));
 
 jest.mock('../../src/controllers/promptController.js', () => ({
@@ -114,6 +123,7 @@ jest.mock('../../src/controllers/promptController.js', () => ({
 }));
 
 jest.mock('../../src/controllers/builtinPromptController.js', () => ({
+  setBuiltinPromptGroupLink: routeHandler,
   listBuiltinPrompts: routeHandler,
   getBuiltinPrompt: routeHandler,
   createBuiltinPrompt: routeHandler,
@@ -122,6 +132,7 @@ jest.mock('../../src/controllers/builtinPromptController.js', () => ({
 }));
 
 jest.mock('../../src/controllers/builtinResourceController.js', () => ({
+  setBuiltinResourceGroupLink: routeHandler,
   listBuiltinResources: routeHandler,
   getBuiltinResource: routeHandler,
   createBuiltinResource: routeHandler,
@@ -135,8 +146,12 @@ jest.mock('../../src/controllers/mcpbController.js', () => ({
   uploadMiddleware,
 }));
 
+jest.mock('../../src/controllers/metricsController.js', () => ({ metrics: routeHandler }));
+
 jest.mock('../../src/controllers/healthController.js', () => ({
   healthCheck: routeHandler,
+  livenessCheck: routeHandler,
+  readinessCheck: routeHandler,
 }));
 
 jest.mock('../../src/controllers/betterAuthController.js', () => ({
@@ -145,9 +160,11 @@ jest.mock('../../src/controllers/betterAuthController.js', () => ({
 
 jest.mock('../../src/controllers/openApiController.js', () => ({
   getOpenAPISpec: routeHandler,
+  getScopedOpenAPISpec: routeHandler,
+  executeScopedOpenAPITool: routeHandler,
   getOpenAPIServers: routeHandler,
   getOpenAPIStats: routeHandler,
-  executeToolViaOpenAPI: routeHandler,
+  executeToolViaOpenAPI: openApiToolHandler,
   getGroupOpenAPISpec: routeHandler,
 }));
 
@@ -182,8 +199,10 @@ jest.mock('../../src/controllers/oauthDynamicRegistrationController.js', () => (
 
 jest.mock('../../src/controllers/bearerKeyController.js', () => ({
   getBearerKeys: routeHandler,
+  getPersonalBearerKeyServerOptions: routeHandler,
   createBearerKey: routeHandler,
   updateBearerKey: routeHandler,
+  resetBearerKey: routeHandler,
   deleteBearerKey: routeHandler,
 }));
 
@@ -201,6 +220,23 @@ jest.mock('../../src/controllers/hostedInternalController.js', () => ({
   getHostedInternalRuntimeCatalog: routeHandler,
 }));
 
+jest.mock('../../src/controllers/hostedSkillController.js', () => ({
+  listHostedSkills: routeHandler,
+  discoverHostedSkills: routeHandler,
+  previewHostedSkillFile: routeHandler,
+  getHostedSkillShareCandidates: routeHandler,
+  requireSkillImportAllowed: routeHandler,
+  uploadSkillDirectory: uploadMiddleware,
+  importHostedSkill: routeHandler,
+  publishHostedSkill: routeHandler,
+  updateGroupHostedSkills: routeHandler,
+  deleteHostedSkill: routeHandler,
+  listHostedSkillRevisions: routeHandler,
+  restoreHostedSkillRevision: routeHandler,
+  getHostedSkillRevision: routeHandler,
+  previewHostedSkillRevisionFile: routeHandler,
+}));
+
 jest.mock('../../src/controllers/templateController.js', () => ({
   exportConfigTemplate: routeHandler,
   exportGroupAsTemplate: routeHandler,
@@ -215,6 +251,13 @@ jest.mock('../../src/controllers/contextCostController.js', () => ({
 jest.mock('../../src/controllers/smartRoutingController.js', () => ({
   getSmartRoutingPerformance: routeHandler,
   reindexSmartRouting: routeHandler,
+}));
+
+jest.mock('../../src/controllers/auditController.js', () => ({
+  checkAuditAvailable: auditRouteHandler,
+  getAuditEvents: auditRouteHandler,
+  exportAuditEventsHandler: auditRouteHandler,
+  cleanupAuditEvents: auditRouteHandler,
 }));
 
 jest.mock('../../src/middlewares/auth.js', () => ({
@@ -247,13 +290,15 @@ import {
   hostedInternalEventRateLimiter,
 } from '../../src/utils/rateLimit.js';
 import { requireAdminMiddleware } from '../../src/utils/requireAdmin.js';
+import { replicaConfiguration } from '../../src/middlewares/replicaConfig.js';
+import { registerAuthorizationEvaluator } from '../../src/services/authorization/index.js';
 import { initRoutes } from '../../src/routes/index.js';
 
 type ExpressLayer = {
   handle?: ExpressLayerHandle;
   name?: string;
   route?: {
-    path: string;
+    path: string | string[];
     methods: Record<string, boolean>;
     stack?: ExpressLayer[];
   };
@@ -282,7 +327,10 @@ const routerContainsRoute = (
   path: string,
 ): boolean =>
   routerHandle.stack?.some(
-    (layer) => layer.route?.path === path && Boolean(layer.route.methods[method.toLowerCase()]),
+    (layer) =>
+      (Array.isArray(layer.route?.path)
+        ? layer.route.path.includes(path)
+        : layer.route?.path === path) && Boolean(layer.route?.methods[method.toLowerCase()]),
   ) ?? false;
 
 const findAppRoute = (
@@ -293,7 +341,10 @@ const findAppRoute = (
   const appRouter = (app as express.Application & { _router?: { stack?: ExpressLayer[] } })._router;
 
   return appRouter?.stack?.find(
-    (layer) => layer.route?.path === path && Boolean(layer.route.methods[method.toLowerCase()]),
+    (layer) =>
+      (Array.isArray(layer.route?.path)
+        ? layer.route.path.includes(path)
+        : layer.route?.path === path) && Boolean(layer.route?.methods[method.toLowerCase()]),
   );
 };
 
@@ -319,7 +370,18 @@ describe('initRoutes authenticated API rate limiting', () => {
       true,
     );
     expect(routerContainsRoute(protectedRouter!, 'get', '/servers/:name')).toBe(true);
+    expect(routerContainsRoute(protectedRouter!, 'post', '/servers/:serverName/tools/toggle')).toBe(true);
+    expect(
+      routerContainsRoute(
+        protectedRouter!,
+        'put',
+        '/servers/:serverName/tools/:toolName/result-compression',
+      ),
+    ).toBe(true);
     expect(routerContainsRoute(protectedRouter!, 'post', '/servers/:name/oauth/disconnect')).toBe(
+      true,
+    );
+    expect(routerContainsRoute(protectedRouter!, 'post', '/servers/:name/oauth/authorize')).toBe(
       true,
     );
     expect(routerContainsRoute(protectedRouter!, 'put', '/oauth/clients/:clientId')).toBe(true);
@@ -424,6 +486,46 @@ describe('initRoutes authenticated API rate limiting', () => {
     expect(findAppRoute(app, 'get', '/api/:name/openapi.yaml')).toBeDefined();
   });
 
+  it('routes dashboard tool calls before the OpenAPI wildcard without changing OpenAPI tool paths', async () => {
+    const app = express();
+    app.use(express.json());
+    await initRoutes(app);
+
+    const dashboardRoute = findAppRoute(app, 'post', '/api/tools/call/:server');
+    expect(dashboardRoute?.route?.stack?.map((layer) => layer.handle)).toEqual([
+      authenticatedRouteRateLimiter,
+      replicaConfiguration,
+      dashboardToolCallHandler,
+    ]);
+
+    const dashboardResponse = await request(app)
+      .post('/api/tools/call/shared')
+      .send({ toolName: 'echo', arguments: {} });
+
+    expect(dashboardResponse.status).toBe(200);
+    expect(dashboardResponse.body).toEqual({ success: true, route: 'dashboard' });
+    expect(dashboardToolCallHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ params: { server: 'shared' } }),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(openApiToolHandler).not.toHaveBeenCalled();
+
+    dashboardToolCallHandler.mockClear();
+    openApiToolHandler.mockClear();
+
+    const openApiResponse = await request(app).post('/api/tools/shared/echo').send({});
+
+    expect(openApiResponse.status).toBe(200);
+    expect(openApiResponse.body).toEqual({ route: 'openapi' });
+    expect(openApiToolHandler).toHaveBeenCalledWith(
+      expect.objectContaining({ params: { serverName: 'shared', toolName: 'echo' } }),
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(dashboardToolCallHandler).not.toHaveBeenCalled();
+  });
+
   it('records the Better Auth providers as mounted once their handler is mounted', async () => {
     mockGetBetterAuthRuntimeConfig.mockReturnValueOnce({
       enabled: true,
@@ -442,4 +544,89 @@ describe('initRoutes authenticated API rate limiting', () => {
 
     expect(mockSetMountedSsoProviders).toHaveBeenCalledWith(['oidc']);
   });
+});
+
+it('registers root and path-aware resource metadata before the dashboard', async () => {
+  const app = express();
+  await initRoutes(app);
+  expect(findAppRoute(app, 'get', '/.well-known/oauth-protected-resource')).toBeDefined();
+  expect(
+    findAppRoute(app, 'get', '/.well-known/oauth-protected-resource/:resourcePath(*)'),
+  ).toBeDefined();
+});
+
+
+it('registers metrics at the root independently of dashboard API authentication', async () => {
+  const app = express();
+  await initRoutes(app);
+  expect(findAppRoute(app, 'get', '/metrics')).toBeDefined();
+});
+
+it('registers the client metadata document publicly, like the OAuth callback', async () => {
+  const app = express();
+  await initRoutes(app);
+
+  // The authorization server dereferences this URL server-to-server while
+  // identifying the client, so it must resolve without dashboard authentication.
+  const route = findAppRoute(app, 'get', '/oauth/client-metadata.json');
+  expect(route).toBeDefined();
+  expect(route?.route?.stack?.map((layer) => layer.handle)).not.toContain(
+    authenticatedRouteRateLimiter,
+  );
+});
+
+it('enforces audit.read, audit.export, and audit.manage independently on mounted production audit routes', async () => {
+  const unregister = registerAuthorizationEvaluator({
+    id: 'test-mounted-audit-routes',
+    applies: (req) =>
+      req.action === 'audit.read' ||
+      req.action === 'audit.export' ||
+      req.action === 'audit.manage',
+    evaluate: (req) => {
+      const username = req.subject.principal?.username;
+      const allowed =
+        (req.action === 'audit.read' && username === 'read-only') ||
+        (req.action === 'audit.export' && username === 'export-only') ||
+        (req.action === 'audit.manage' && username === 'manage-only');
+      return {
+        allowed,
+        effect: allowed ? 'allow' : 'deny',
+        mode: 'managed',
+        reason: allowed ? 'mounted-route-test' : 'denied-by-test-evaluator',
+        evaluatorId: 'test-mounted-audit-routes',
+      };
+    },
+  });
+
+  const app = express();
+  app.use((req, _res, next) => {
+    const username = req.header('x-test-user');
+    (req as express.Request & { user?: { username: string; isAdmin: boolean } }).user = username
+      ? { username, isAdmin: false }
+      : undefined;
+    next();
+  });
+  await initRoutes(app);
+
+  try {
+    // export-only principal: /api/audit/export succeeds without audit.read, while list/available/cleanup are 403
+    expect((await request(app).get('/api/audit/available').set('x-test-user', 'export-only')).status).toBe(403);
+    expect((await request(app).get('/api/audit').set('x-test-user', 'export-only')).status).toBe(403);
+    expect((await request(app).get('/api/audit/export?format=csv').set('x-test-user', 'export-only')).status).toBe(200);
+    expect((await request(app).get('/api/audit/export?format=jsonl').set('x-test-user', 'export-only')).status).toBe(200);
+    expect((await request(app).delete('/api/audit/cleanup').set('x-test-user', 'export-only')).status).toBe(403);
+
+    // read-only principal: list/available succeed, export and cleanup are 403
+    expect((await request(app).get('/api/audit/available').set('x-test-user', 'read-only')).status).toBe(200);
+    expect((await request(app).get('/api/audit').set('x-test-user', 'read-only')).status).toBe(200);
+    expect((await request(app).get('/api/audit/export?format=csv').set('x-test-user', 'read-only')).status).toBe(403);
+    expect((await request(app).delete('/api/audit/cleanup').set('x-test-user', 'read-only')).status).toBe(403);
+
+    // manage-only principal: cleanup succeeds, list and export are 403
+    expect((await request(app).get('/api/audit').set('x-test-user', 'manage-only')).status).toBe(403);
+    expect((await request(app).get('/api/audit/export?format=jsonl').set('x-test-user', 'manage-only')).status).toBe(403);
+    expect((await request(app).delete('/api/audit/cleanup').set('x-test-user', 'manage-only')).status).toBe(200);
+  } finally {
+    unregister();
+  }
 });

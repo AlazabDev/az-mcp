@@ -1,3 +1,6 @@
+/** Translation key for the services section; the text lives in src/alazab/extension.tsx. */
+export const ALAZAB_SERVICES_LABEL_KEY = 'alazab.nav.services';
+
 // Navigation catalog mirrors the service directories under /mnt/mcp.
 // Entries describe intended integrations; they do not imply that a service is connected.
 export const alazabServices = [

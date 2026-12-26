@@ -117,6 +117,57 @@ describe('mcpbController - uploadMcpbFile', () => {
     expect(fs.existsSync(path.join(finalExtractDir, 'server.js'))).toBe(true);
   });
 
+  it('renames the extracted bundle into an absent destination on every platform', async () => {
+    const mcpbFilePath = createMcpbFile('weather-server');
+    const { response, json, status } = createResponse();
+    const finalExtractDir = path.join(tempRoot, 'data/uploads/mcpb/server-weather-server');
+    const destinationExistsAtRename: boolean[] = [];
+    const renameSync = fs.renameSync.bind(fs);
+    const renameSpy = jest.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+      destinationExistsAtRename.push(fs.existsSync(destination));
+      renameSync(source, destination);
+    });
+
+    try {
+      await uploadMcpbFile(createAdminRequest(mcpbFilePath), response);
+
+      expect(destinationExistsAtRename).toEqual([false]);
+      expect(renameSpy).toHaveBeenCalledWith(expect.any(String), finalExtractDir);
+      expect(status).not.toHaveBeenCalled();
+      expect(json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+      expect(fs.existsSync(path.join(finalExtractDir, 'manifest.json'))).toBe(true);
+      expect(fs.existsSync(path.join(finalExtractDir, 'server.js'))).toBe(true);
+    } finally {
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('replaces only its own extract directory, not other servers sharing its name prefix', async () => {
+    const uploadDir = path.join(tempRoot, 'data/uploads/mcpb');
+    const ownDir = path.join(uploadDir, 'server-foo');
+    const siblingDir = path.join(uploadDir, 'server-foo-bar');
+    fs.mkdirSync(ownDir, { recursive: true });
+    fs.writeFileSync(path.join(ownDir, 'stale.js'), 'old version');
+    fs.mkdirSync(siblingDir, { recursive: true });
+    fs.writeFileSync(path.join(siblingDir, 'server.js'), 'another server');
+
+    const mcpbFilePath = createMcpbFile('foo');
+    const { response, json, status } = createResponse();
+
+    await uploadMcpbFile(createAdminRequest(mcpbFilePath), response);
+
+    expect(status).not.toHaveBeenCalled();
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: true,
+        data: expect.objectContaining({ extractDir: ownDir }),
+      }),
+    );
+    expect(fs.existsSync(path.join(ownDir, 'stale.js'))).toBe(false);
+    expect(fs.existsSync(path.join(ownDir, 'manifest.json'))).toBe(true);
+    expect(fs.readFileSync(path.join(siblingDir, 'server.js'), 'utf-8')).toBe('another server');
+  });
+
   it('rejects uploads from non-admin users without extracting anything', async () => {
     const mcpbFilePath = createMcpbFile('weather-server');
     const { response, json, status } = createResponse();

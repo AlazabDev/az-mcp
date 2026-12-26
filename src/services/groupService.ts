@@ -1,11 +1,26 @@
+import { isGroupRouteId } from '../utils/routeGroup.js';
 import { randomUUID } from 'node:crypto';
-import { validateGroupAccess } from '../utils/groupAccess.js';
+import { getGroupNameError, validateGroupAccess } from '../utils/groupAccess.js';
 import { IGroup, IGroupServerConfig } from '../types/index.js';
-import { notifyToolChanged } from './mcpService.js';
+import {
+  broadcastToolListChanged,
+  broadcastPromptListChanged,
+  broadcastResourceListChanged,
+} from './mcpService.js';
 import { getDataService } from './services.js';
 import { UserContextService } from './userContextService.js';
 import { getGroupDao, getServerDao, getSystemConfigDao } from '../dao/index.js';
+import { runAfterTransactionCommit, withDatabaseSavepoint } from '../db/transactionContext.js';
 import { logger } from '../utils/logger.js';
+
+// Group edits change capability exposure, not upstream connection configuration.
+const broadcastGroupListsChanged = (): void => {
+  void runAfterTransactionCommit(() => {
+    broadcastToolListChanged();
+    broadcastPromptListChanged();
+    broadcastResourceListChanged();
+  });
+};
 
 // Helper function to normalize group servers configuration
 export const normalizeGroupServers = (
@@ -26,6 +41,7 @@ export const normalizeGroupServers = (
     return {
       name: server.name,
       ...(alias ? { alias } : {}),
+      ...(server.preserveToolNames === true ? { preserveToolNames: true } : {}),
       tools: server.tools || 'all',
       prompts: server.prompts || 'all',
       resources: server.resources || 'all',
@@ -134,11 +150,14 @@ export const getGroupByIdOrName = async (key: string): Promise<IGroup | undefine
 
   const groups = await getAllGroups();
   return (
-    groups.find(
-      (group) => group.id === key || (group.name === key && routingConfig.enableGroupNameRoute),
-    ) || undefined
+    groups.find((group) => group.id === key) ??
+    groups.find((group) => routingConfig.enableGroupNameRoute && group.name === key)
   );
 };
+
+// Group names share a route namespace with server names and group UUIDs.
+const conflictsWithRoute = async (name: string): Promise<boolean> =>
+  isGroupRouteId(name) || (await getServerDao().findAll()).some((server) => server.name === name);
 
 // Create a new group
 export const createGroup = async (
@@ -146,16 +165,22 @@ export const createGroup = async (
   description?: string,
   servers: string[] | IGroupServerConfig[] = [],
   owner?: string,
-  access: Pick<IGroup, 'visibility' | 'sharedWithUsers'> = {},
+  access: Pick<
+    IGroup,
+    'visibility' | 'sharedWithUsers' | 'sharedWithUserGroups' | 'instructions' | 'skillsDelivery'
+  > = {},
 ): Promise<IGroup | null> => {
-  try {
+  if (getGroupNameError(name)) return null;
+  name = name.trim();
+
+  return withDatabaseSavepoint(async () => {
     const groupDao = getGroupDao();
 
     if (validateGroupAccess(access)) return null;
 
     // Check if group with same name already exists
     const existingGroup = await groupDao.findByName(name);
-    if (existingGroup) {
+    if (existingGroup || (await conflictsWithRoute(name))) {
       return null;
     }
 
@@ -168,18 +193,23 @@ export const createGroup = async (
       id: randomUUID(),
       name,
       description,
+      ...(access.instructions ? { instructions: access.instructions } : {}),
+      ...(access.skillsDelivery ? { skillsDelivery: access.skillsDelivery } : {}),
       servers: validServers,
       owner: owner || 'admin',
       visibility: access.visibility ?? 'private',
       sharedWithUsers: [...new Set(access.sharedWithUsers?.map((name) => name.trim()) || [])],
+      sharedWithUserGroups: [
+        ...new Set(access.sharedWithUserGroups?.map((name) => name.trim()) || []),
+      ],
     };
 
     const createdGroup = await groupDao.create(newGroup);
     return createdGroup;
-  } catch (error) {
+  }).catch((error) => {
     logger.error('Failed to create group:', error);
     return null;
-  }
+  });
 };
 
 // Update an existing group
@@ -193,10 +223,15 @@ export const updateGroup = async (id: string, data: Partial<IGroup>): Promise<IG
       return null;
     }
 
+    if (data.name !== undefined) {
+      if (getGroupNameError(data.name)) return null;
+      data = { ...data, name: data.name.trim() };
+    }
+
     // Check for name uniqueness if name is being updated
-    if (data.name && data.name !== existingGroup.name) {
+    if (data.name !== undefined && data.name !== existingGroup.name) {
       const groupWithName = await groupDao.findByName(data.name);
-      if (groupWithName) {
+      if (groupWithName || (await conflictsWithRoute(data.name))) {
         return null;
       }
     }
@@ -210,10 +245,15 @@ export const updateGroup = async (id: string, data: Partial<IGroup>): Promise<IG
       }
     }
 
-    const updatedGroup = await groupDao.update(id, data);
+    // A rename also moves bearer key scopes to the new name in the same atomic write, and
+    // is rejected if the new name equals a group ID (keys match groups by name or ID).
+    const renamed = data.name !== undefined && data.name !== existingGroup.name;
+    const updatedGroup = renamed
+      ? await groupDao.updateWithKeyScopes(id, data)
+      : await groupDao.update(id, data);
 
     if (updatedGroup) {
-      notifyToolChanged();
+      broadcastGroupListsChanged();
     }
 
     return updatedGroup;
@@ -245,7 +285,7 @@ export const updateGroupServers = async (
     const updatedGroup = await groupDao.update(groupId, { servers: validServers });
 
     if (updatedGroup) {
-      notifyToolChanged();
+      broadcastGroupListsChanged();
     }
 
     return updatedGroup;
@@ -265,7 +305,18 @@ export const deleteGroup = async (id: string): Promise<boolean> => {
       return false;
     }
 
-    return await groupDao.delete(id);
+    const deleted = await groupDao.delete(id);
+    if (deleted) {
+      await runAfterTransactionCommit(async () => {
+        try {
+          const { removeTarget } = await import('./plugins/gitTarget.js');
+          removeTarget(existingGroup.id);
+        } catch {
+          logger.error('Failed to remove Git marketplace settings', { groupId: existingGroup.id });
+        }
+      });
+    }
+    return deleted;
   } catch (error) {
     logger.error(`Failed to delete group ${id}:`, error);
     return false;
@@ -297,16 +348,19 @@ export const addServerToGroup = async (
     // Add server to group if not already in it
     if (!normalizedServers.some((s) => s.name === serverName)) {
       normalizedServers.push({ name: serverName, tools: 'all', prompts: 'all', resources: 'all' });
+      if (hasDuplicateExposedServerName(normalizedServers)) {
+        return null;
+      }
+
       const updatedGroup = await groupDao.update(groupId, { servers: normalizedServers });
 
       if (updatedGroup) {
-        notifyToolChanged();
+        broadcastGroupListsChanged();
       }
 
       return updatedGroup;
     }
 
-    notifyToolChanged();
     return group;
   } catch (error) {
     logger.error(`Failed to add server ${serverName} to group ${groupId}:`, error);
@@ -333,7 +387,13 @@ export const removeServerFromGroup = async (
     const normalizedServers = normalizeGroupServers(group.servers);
     const filteredServers = normalizedServers.filter((server) => server.name !== serverName);
 
-    return await groupDao.update(groupId, { servers: filteredServers });
+    const updatedGroup = await groupDao.update(groupId, { servers: filteredServers });
+
+    if (updatedGroup) {
+      broadcastGroupListsChanged();
+    }
+
+    return updatedGroup;
   } catch (error) {
     logger.error(`Failed to remove server ${serverName} from group ${groupId}:`, error);
     return null;
@@ -410,7 +470,9 @@ export const updateServerToolsInGroup = async (
     const updatedGroup = await groupDao.update(groupId, { servers: normalizedServers });
 
     if (updatedGroup) {
-      notifyToolChanged();
+      void runAfterTransactionCommit(() => {
+        broadcastToolListChanged();
+      });
     }
 
     return updatedGroup;

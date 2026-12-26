@@ -14,6 +14,18 @@ jest.mock('openid-client', () => ({
   refreshTokenGrant: jest.fn(),
 }));
 
+// Keep the real OAuth bearer module and only substitute the token resolver so a
+// test can control which protected-resource URI is accepted. The mock instance
+// is published on globalThis because jest.mock factories are hoisted above the
+// module-level bindings they would otherwise close over.
+jest.mock('../../src/utils/oauthBearer.js', () => {
+  const actual = jest.requireActual('../../src/utils/oauthBearer.js');
+  const resolveOAuthUserFromToken = jest.fn(async () => null);
+  (globalThis as Record<string, unknown>).__resolveOAuthUserFromTokenMock =
+    resolveOAuthUserFromToken;
+  return { ...actual, resolveOAuthUserFromToken };
+});
+
 import { Server } from 'http';
 import { AppServer } from '../../src/server.js';
 // Keep an independent v1 client to verify the v2 server's wire compatibility.
@@ -27,16 +39,24 @@ import {
 import { TestServerHelper } from '../utils/testServerHelper.js';
 import * as mockSettings from '../utils/mockSettings.js';
 import {
+  broadcastToolListChanged,
+  broadcastPromptListChanged,
+  broadcastResourceListChanged,
   cleanupAllServers,
   deleteMcpServer,
   getServerByName,
   updateServerToolsCache,
 } from '../../src/services/mcpService.js';
 import type { ServerInfo } from '../../src/types/index.js';
-import { transports } from '../../src/services/sseService.js';
+import {
+  closeModernMcpHandler,
+  sweepIdleHttpSessions,
+  transports,
+} from '../../src/services/sseService.js';
 import { MCP_APPS_CAPABILITIES } from '../../src/utils/mcpApps.js';
 import { UserContextService } from '../../src/services/userContextService.js';
-import { getSystemConfigDao } from '../../src/dao/index.js';
+import { getSystemConfigDao, getBearerKeyDao, getGroupDao } from '../../src/dao/index.js';
+import { bearerKeyMatches } from '../../src/utils/bearerKeyToken.js';
 
 describe('Real Client Transport Integration Tests', () => {
   let _appServer: AppServer;
@@ -114,6 +134,24 @@ describe('Real Client Transport Integration Tests', () => {
 
     // Wait a bit to ensure all async operations complete
     await new Promise((resolve) => setTimeout(resolve, 100));
+  });
+
+  it('denies ambiguous legacy group and server paths on both transports', async () => {
+    const groups = getGroupDao();
+    const group = await groups.create({
+      name: 'test-server-1', visibility: 'public', owner: 'admin', servers: ['test-server-1'],
+    });
+    try {
+      for (const transport of ['mcp', 'sse']) {
+        const response = await fetch(`${baseURL}/${transport}/test-server-1`, {
+          headers: { Authorization: 'Bearer test-auth-token-123', Accept: 'text/event-stream' },
+        });
+        await response.body?.cancel();
+        expect(response.status).toBe(403);
+      }
+    } finally {
+      await groups.delete(group.id);
+    }
   });
 
   describe('SSE Client Transport Tests', () => {
@@ -904,13 +942,66 @@ describe('Real Client Transport Integration Tests', () => {
           const { result } = await response.json();
           const enabled = capabilities === MCP_APPS_CAPABILITIES;
           expect(result.tools.map((tool: { name: string }) => tool.name)).toEqual(
-            enabled ? ['app-public', 'app-only'] : ['test-server-1-app-public'],
+            enabled ? ['app-public', 'app-only'] : ['app-public'],
           );
           if (enabled) expect(result.tools[0]._meta.ui.resourceUri).toBe('ui://test/app');
           else expect(result.tools[0]._meta?.ui).toBeUndefined();
         }
       } finally {
         info.tools = tools;
+      }
+    });
+
+    it.each([
+      ['tools', broadcastToolListChanged],
+      ['prompts', broadcastPromptListChanged],
+      ['resources', broadcastResourceListChanged],
+    ] as const)('notifies an already-connected modern %s subscriber', async (kind, broadcast) => {
+      const client = new ModernClient(
+        { name: 'list-change-test', version: '1' },
+        { versionNegotiation: { mode: 'auto' } },
+      );
+      const transport = new ModernStreamableHTTPClientTransport(new URL(`${baseURL}/mcp`), {
+        requestInit: { headers: { Authorization: 'Bearer test-auth-token-123' } },
+      });
+      const received = jest.fn();
+      const unrequested = jest.fn();
+      const otherKind = kind === 'tools' ? 'prompts' : 'tools';
+      client.setNotificationHandler(`notifications/${kind}/list_changed`, received);
+      client.setNotificationHandler(`notifications/${otherKind}/list_changed`, unrequested);
+      const info = getServerByName('test-server-1')!;
+      const originalTools = info.tools;
+      try {
+        await client.connect(transport);
+        expect(client.getProtocolEra()).toBe('modern');
+        const subscription = await client.listen({ [`${kind}ListChanged`]: true });
+        if (kind === 'tools') {
+          updateServerToolsCache(info, [
+            { name: 'new-subscribed-tool', inputSchema: { type: 'object' } },
+          ]);
+        }
+        if (otherKind === 'tools') broadcastToolListChanged();
+        else broadcastPromptListChanged();
+        broadcast();
+        const deadline = Date.now() + 2000;
+        while (!received.mock.calls.length && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect(received).toHaveBeenCalledTimes(1);
+        expect(unrequested).not.toHaveBeenCalled();
+        if (kind === 'tools') {
+          expect((await client.listTools({})).tools).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ name: 'test-server-1-new-subscribed-tool' }),
+            ]),
+          );
+        }
+        await subscription.close();
+      } finally {
+        info.tools = originalTools;
+        await client.close();
+        await closeModernMcpHandler();
+        expect(() => broadcast()).not.toThrow();
       }
     });
 
@@ -1075,6 +1166,49 @@ describe('Real Client Transport Integration Tests', () => {
       expect(error).toBeNull();
       expect(isConnected).toBe(true);
     }, 60000);
+
+    it('keeps an open HTTP stream alive and expires the abandoned session after an idle hour', async () => {
+      const url = new URL('/mcp/integration-test-group', baseURL);
+      const headers = { Authorization: 'Bearer test-auth-token-123' };
+      const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
+      const client = new Client({ name: 'idle-test', version: '1' }, { capabilities: {} });
+      const hour = 60 * 60 * 1000;
+      try {
+        await client.connect(transport);
+        await client.listTools({});
+        const id = transport.sessionId!;
+        expect(transports[id]).toBeDefined();
+        sweepIdleHttpSessions(Date.now() + 2 * hour);
+        expect(transports[id]).toBeDefined();
+        await client.close();
+        // Let the server observe the client's socket close.
+        for (let i = 0; i < 50 && transports[id]; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          sweepIdleHttpSessions(Date.now() + hour - 5000);
+          expect(transports[id]).toBeDefined();
+          sweepIdleHttpSessions(Date.now() + hour);
+        }
+        expect(transports[id]).toBeUndefined();
+        // This fixture enables owner-bound rebuild. A POST should restore the session.
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            Accept: 'application/json, text/event-stream',
+            'Content-Type': 'application/json',
+            'mcp-session-id': id,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        });
+        expect(await response.text()).toContain('"tools"');
+        expect(response.status).toBe(200);
+        expect(transports[id]).toBeDefined();
+        sweepIdleHttpSessions(Date.now() + hour);
+        expect(transports[id]).toBeUndefined();
+      } finally {
+        await client.close();
+      }
+    });
 
     it('continues an existing HTTP session through equivalent group routes', async () => {
       const testGroup = 'integration-test-group';
@@ -1308,6 +1442,21 @@ describe('Real Client Transport Integration Tests', () => {
       authBaseURL = authResult.baseURL;
     }, 60000);
 
+    // `INSTALL_BASE_URL` wins over the request Host in the production audience
+    // resolver. Other suites in the same Jest worker set it and rely on their
+    // own cleanup, so an inherited value would silently change the audience
+    // these tests assert on. Pin it off for this describe only; the shared test
+    // defaults are untouched.
+    let savedInstallBaseUrl: string | undefined;
+    beforeEach(() => {
+      savedInstallBaseUrl = process.env.INSTALL_BASE_URL;
+      delete process.env.INSTALL_BASE_URL;
+    });
+    afterEach(() => {
+      if (savedInstallBaseUrl === undefined) delete process.env.INSTALL_BASE_URL;
+      else process.env.INSTALL_BASE_URL = savedInstallBaseUrl;
+    });
+
     afterAll(async () => {
       if (_authHttpServer) {
         _authHttpServer.close();
@@ -1442,6 +1591,136 @@ describe('Real Client Transport Integration Tests', () => {
 
       expect(error).toBeNull();
       expect(isConnected).toBe(true);
+    }, 60000);
+
+    it('binds the SSE POST /messages follow-up to the resource recorded on GET /sse/:group', async () => {
+      // Regression (P1): a legacy SSE client authenticates `GET /sse/:group` and
+      // is handed a different URL for the MCP traffic (`POST /messages`). The
+      // audience check must reuse the URI that authorized the session, so the
+      // resolver has to observe the GET resource on both requests.
+      const token = 'oauth-resource-token';
+      const expectedResource = `${authBaseURL}/sse/integration-test-group`;
+
+      // The point of this regression is that a *non-static* bearer token is
+      // validated by the OAuth resolver. If the token ever collided with a
+      // configured bearer key, `validateBearerAuth` would authenticate it
+      // before reaching the resolver and the test would silently prove
+      // nothing. Fail loudly instead of relying on key-configuration luck.
+      const enabledKeys = await getBearerKeyDao().findEnabled();
+      expect(enabledKeys.some((key) => bearerKeyMatches(key, token))).toBe(false);
+
+      const resolveMock = (globalThis as Record<string, unknown>)
+        .__resolveOAuthUserFromTokenMock as jest.Mock | undefined;
+      expect(resolveMock).toBeDefined();
+      resolveMock!.mockClear();
+      resolveMock!.mockImplementation(async (presented: string, resource?: string) =>
+        presented === token && resource === expectedResource
+          ? { username: 'testuser', password: '', isAdmin: true }
+          : null,
+      );
+
+      // Only calls for our token count; the resolver is shared with earlier
+      // requests in this file that use the static key.
+      const seenResources = () =>
+        resolveMock!.mock.calls
+          .filter(([presented]) => presented === token)
+          .map(([, resource]) => resource);
+
+      const transport = new SSEClientTransport(
+        new URL(`${authBaseURL}/sse/integration-test-group`),
+        {
+          requestInit: {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          },
+        },
+      );
+
+      const client = new Client(
+        {
+          name: 'sse-oauth-resource-test-client',
+          version: '1.0.0',
+        },
+        {
+          capabilities: {
+            tools: {},
+            resources: {},
+            prompts: {},
+          },
+        },
+      );
+
+      try {
+        // connect() performs the GET /sse handshake and the first POST /messages
+        // (initialize), which is exactly the GET→POST exchange under test.
+        await client.connect(transport, {});
+        // The GET alone must have gone through OAuth validation against the
+        // /sse/:group audience.
+        expect(seenResources()).toContain(expectedResource);
+
+        // A second POST /messages (tools/list) must still authenticate against the
+        // resource recorded on the SSE GET, not against `/messages` itself.
+        const tools = await client.listTools({});
+        expect(Array.isArray(tools.tools)).toBe(true);
+        expect(tools.tools.length).toBeGreaterThan(0);
+
+        // The resolver must see the original GET audience on both requests and
+        // never the /messages URL the legacy client posts to.
+        const resources = seenResources();
+        expect(resources.length).toBeGreaterThanOrEqual(2);
+        expect(new Set(resources)).toEqual(new Set([expectedResource]));
+        expect(resources).not.toContain(`${authBaseURL}/messages`);
+        expect(resources).not.toContain(`${authBaseURL}/testuser/messages`);
+      } finally {
+        await client.close();
+        resolveMock!.mockReset();
+        resolveMock!.mockImplementation(async () => null);
+      }
+    }, 60000);
+
+    it('rejects an unknown bearer token that matches no static key and no OAuth resource', async () => {
+      // Negative control for the regression above: if the SSE transport could
+      // still fall back to static-key auth (or skip bearer validation), an
+      // invalid token would connect. It must fail at the handshake instead.
+      const token = 'oauth-resource-token';
+      const resolveMock = (globalThis as Record<string, unknown>)
+        .__resolveOAuthUserFromTokenMock as jest.Mock | undefined;
+      expect(resolveMock).toBeDefined();
+      resolveMock!.mockClear();
+      // Resolver sees the request but rejects every audience.
+      resolveMock!.mockImplementation(async () => null);
+
+      const transport = new SSEClientTransport(
+        new URL(`${authBaseURL}/sse/integration-test-group`),
+        { requestInit: { headers: { Authorization: `Bearer ${token}` } } },
+      );
+      const client = new Client(
+        { name: 'sse-oauth-negative-control', version: '1.0.0' },
+        { capabilities: { tools: {}, resources: {}, prompts: {} } },
+      );
+
+      let error: unknown;
+      let consultedResources: unknown[];
+      try {
+        await client.connect(transport, {});
+      } catch (err) {
+        error = err;
+      } finally {
+        // Capture the resolver calls before resetting the shared mock.
+        consultedResources = resolveMock!.mock.calls
+          .filter(([presented]) => presented === token)
+          .map(([, resource]) => resource);
+        await client.close().catch(() => undefined);
+        resolveMock!.mockReset();
+        resolveMock!.mockImplementation(async () => null);
+      }
+
+      expect(error).toBeDefined();
+      expect((error as Error).message).toContain('401');
+      // The resolver was consulted against the /sse audience, proving the
+      // request is not satisfied by a static key before OAuth validation.
+      expect(consultedResources).toEqual([`${authBaseURL}/sse/integration-test-group`]);
     }, 60000);
 
     it('should connect with StreamableHTTPClientTransport with auth', async () => {

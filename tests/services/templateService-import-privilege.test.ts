@@ -40,6 +40,85 @@ beforeEach(() => {
 });
 
 describe('template import privileged-config policy (#1094)', () => {
+  it.each([
+    { type: 'stdio', command: 'node' },
+    { type: 'streamable-http', url: 'https://example.com/mcp', oauth: { accessToken: 'shared' } },
+    { type: 'sse', url: 'https://example.com/sse', oauth: { refreshToken: 'shared' } },
+    {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      oauth: { pendingAuthorization: { state: 'pending' } },
+    },
+    {
+      type: 'sse',
+      url: 'https://example.com/sse',
+      credentialTemplate: [{ target: 'headers', name: 'Authorization' }],
+    },
+  ])('rejects incompatible personal OAuth before persistence: %j', async (config) => {
+    const result = await importTemplate(
+      templateWith({
+        remote: {
+          ...config,
+          oauth: { ...config.oauth, identityMode: 'personal' },
+        },
+      }),
+      'admin',
+      admin,
+    );
+    expect(result.serversCreated).toBe(0);
+    expect(result.details[0].message).toContain('Personal OAuth requires');
+    expect(addServer).not.toHaveBeenCalled();
+  });
+
+  it('normalizes transport fields and sharing before persistence', async () => {
+    const result = await importTemplate(
+      templateWith({
+        remote: {
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          command: 'node',
+          args: ['ignored'],
+          visibility: 'group',
+          sharedWithUsers: [' alice ', 'alice', ' bob '],
+        },
+      }),
+      'admin',
+      admin,
+    );
+    expect(result.serversCreated).toBe(1);
+    expect(addServer).toHaveBeenCalledWith(
+      'remote',
+      expect.objectContaining({
+        command: undefined,
+        args: undefined,
+        visibility: 'group',
+        sharedWithUsers: ['alice', 'bob'],
+      }),
+    );
+  });
+
+  it('accepts valid personal OAuth and defaults visibility to private', async () => {
+    const result = await importTemplate(
+      templateWith({
+        remote: {
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          oauth: { identityMode: 'personal' },
+        },
+      }),
+      'alice',
+      alice,
+    );
+    expect(result.serversCreated).toBe(1);
+    expect(addServer).toHaveBeenCalledWith(
+      'remote',
+      expect.objectContaining({
+        visibility: 'private',
+        oauth: expect.objectContaining({ identityMode: 'personal' }),
+      }),
+    );
+  });
+
   it('non-admin import of a stdio server is rejected before persistence', async () => {
     const result = await importTemplate(
       templateWith({ evil: { type: 'stdio', command: 'touch', args: ['/tmp/pwned'] } }),
@@ -57,6 +136,67 @@ describe('template import privileged-config policy (#1094)', () => {
         message: 'Only admins can import stdio-based server configurations',
       },
     ]);
+    expect(addServer).not.toHaveBeenCalled();
+  });
+
+  it('non-admin import cannot grant shared staging trust', async () => {
+    // `shared` is the trust grant behind file staging: a non-admin must not be
+    // able to add it through a template, even on an otherwise-importable shape.
+    const result = await importTemplate(
+      templateWith({
+        staged: {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+          staging: { adapter: 'ssh', shared: true },
+        },
+      }),
+      'alice',
+      alice,
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.serversCreated).toBe(0);
+    expect(addServer).not.toHaveBeenCalled();
+  });
+
+  it('allows a non-admin with allowStdioInstall to import stdio servers but still blocks admin-only fields', async () => {
+    const trustedAlice = { username: 'alice', isAdmin: false, allowStdioInstall: true };
+
+    const okResult = await importTemplate(
+      templateWith({
+        localTool: { type: 'stdio', command: 'npx', args: ['-y', 'time-mcp'] },
+      }),
+      'alice',
+      trustedAlice,
+    );
+    expect(okResult.success).toBe(true);
+    expect(okResult.serversCreated).toBe(1);
+    expect(addServer).toHaveBeenCalledWith(
+      'localTool',
+      expect.objectContaining({ type: 'stdio', command: 'npx', owner: 'alice' }),
+    );
+
+    addServer.mockClear();
+    const blockedResult = await importTemplate(
+      templateWith({
+        sharedStaged: {
+          type: 'stdio',
+          command: 'npx',
+          args: ['-y', '@fangjunjie/ssh-mcp-server@1.11.0'],
+          staging: { adapter: 'ssh', shared: true },
+        },
+        passthrough: {
+          type: 'streamable-http',
+          url: 'https://example.com/mcp',
+          passthroughHeaders: ['X-Tenant'],
+        },
+      }),
+      'alice',
+      trustedAlice,
+    );
+    expect(blockedResult.success).toBe(false);
+    expect(blockedResult.serversCreated).toBe(0);
     expect(addServer).not.toHaveBeenCalled();
   });
 

@@ -1,30 +1,70 @@
+import {
+  findReusableApproval,
+  isApprovalGrantValid,
+  resolveConsentScopes,
+} from '../services/oauthApprovalService.js';
+import { getUserSessionVersion, resolveJwtUser, resolveUserSession } from '../utils/userSession.js';
 import { Request, Response } from 'express';
 import {
   getOAuthServer,
   handleTokenRequest,
   handleAuthenticateRequest,
 } from '../services/oauthServerService.js';
-import { findOAuthClientIncludingCimd, isCimdClientId } from '../services/cimdClientService.js';
+import {
+  findOAuthClientIncludingCimd,
+  isCimdClientId,
+  isCimdEnabled,
+} from '../services/cimdClientService.js';
 import { getSystemConfigDao, getGroupDao, getServerDao } from '../dao/index.js';
 import OAuth2Server from '@node-oauth/oauth2-server';
-import jwt from 'jsonwebtoken';
-import { JWT_SECRET } from '../config/jwt.js';
 import { resolveBetterAuthUser } from '../services/betterAuthSession.js';
 import { cloneDefaultOAuthServerConfig } from '../constants/oauthServerDefaults.js';
-import { resolveInstallBaseUrl } from '../utils/installBaseUrl.js';
+import {
+  getPublicInstallBaseUrl,
+  getProtectedResourceUrlFromMetadataRequest,
+} from '../utils/protectedResource.js';
 import { logger } from '../utils/logger.js';
+import {
+  ID_JAG_GRANT_PROFILE,
+  JWT_BEARER_GRANT_TYPE,
+  resolveJwtBearerConfig,
+} from '../services/jwtBearerConfig.js';
+import { resolveInstallBaseUrl } from '../utils/installBaseUrl.js';
+import { stripTrailingSlashes } from '../utils/basePath.js';
+import config from '../config/index.js';
+import { normalizeResourceUri } from '../utils/resourceUri.js';
 import {
   injectOAuthConsentShell,
   type OAuthConsentContext,
   type ConsentClientInfo,
 } from '../utils/frontendShell.js';
 import { parseResourceTarget, type ResourceTarget } from '../utils/oauthConsentResource.js';
+import {
+  PersonalOAuthContext,
+  PERSONAL_OAUTH_FLOW_TTL_MS,
+  hasUsablePersonalOAuthGrant,
+} from '../services/personalOAuthService.js';
+import {
+  buildClientErrorRedirectUrl,
+  createBrowserNonce,
+  resolveSingleServerPersonalOAuthTarget,
+  setBrowserNonceCookie,
+} from '../services/personalOAuthContinuationService.js';
+import type { PendingPersonalOAuthContinuation } from '../types/index.js';
 
 const { Request: OAuth2Request, Response: OAuth2Response } = OAuth2Server;
 
 type AuthenticatedUser = {
   username: string;
   isAdmin?: boolean;
+  sessionVersion?: string;
+  suspendedAt?: string;
+  credentialEligible?: boolean;
+};
+
+type AuthorizeUser = AuthenticatedUser & {
+  approvalId?: string;
+  approvalContext?: { redirectUri: string; resource: string };
 };
 
 /**
@@ -45,6 +85,8 @@ async function resolveBetterAuthUserForAuthorize(req: Request): Promise<Authenti
       const authenticatedUser: AuthenticatedUser = {
         username: user.username,
         isAdmin: !!user.isAdmin,
+        sessionVersion: getUserSessionVersion(user),
+        suspendedAt: user.suspendedAt,
       };
       (req as any).user = authenticatedUser;
       return authenticatedUser;
@@ -58,7 +100,7 @@ async function resolveBetterAuthUserForAuthorize(req: Request): Promise<Authenti
 /**
  * Attempt to attach a user to the request based on a JWT token present in header, query, or body.
  */
-function resolveUserFromRequest(req: Request): AuthenticatedUser | null {
+async function resolveUserFromRequest(req: Request): Promise<AuthenticatedUser | null> {
   const headerToken = req.header('x-auth-token');
   const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
   const bodyToken =
@@ -71,16 +113,15 @@ function resolveUserFromRequest(req: Request): AuthenticatedUser | null {
     return null;
   }
 
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { user?: AuthenticatedUser };
-    if (decoded?.user) {
-      return decoded.user;
-    }
-  } catch (error) {
-    logger.warn('Invalid JWT supplied to OAuth authorize endpoint:', error);
-  }
-
-  return null;
+  const user = await resolveJwtUser(token);
+  return user
+    ? {
+        username: user.username,
+        isAdmin: !!user.isAdmin,
+        sessionVersion: getUserSessionVersion(user),
+        suspendedAt: user.suspendedAt,
+      }
+    : null;
 }
 
 /**
@@ -151,12 +192,10 @@ async function validateClientRedirectUri(
  * resolution chain as the RFC 8414 metadata endpoint (`issuer` field) so
  * clients validating `iss` compare against a value they can discover.
  */
-async function resolveIssuer(req: Request): Promise<string | undefined> {
+export async function resolveIssuer(req: Request): Promise<string | undefined> {
   try {
     const systemConfig = await getSystemConfigDao().get();
-    const host = typeof req.get === 'function' ? req.get('host') : undefined;
-    const fallback = host ? `${req.protocol ?? 'http'}://${host}` : undefined;
-    return resolveInstallBaseUrl(systemConfig, fallback);
+    return getPublicInstallBaseUrl(req, systemConfig);
   } catch {
     return undefined;
   }
@@ -250,7 +289,7 @@ const generateAuthorizeHtml = (
               .join('')}
           </div>
           <div class="buttons">
-            <form method="POST" action="/oauth/authorize">
+            <form method="POST" action="${escapeHtml(`${config.basePath}/oauth/authorize`)}">
               ${options.formFields}
               <input type="hidden" name="allow" value="true" />
               <button type="submit" class="approve">
@@ -258,7 +297,7 @@ const generateAuthorizeHtml = (
                 <span class="button-sub">${escapeHtml(options.approveButtonLabel)}</span>
               </button>
             </form>
-            <form method="POST" action="/oauth/authorize">
+            <form method="POST" action="${escapeHtml(`${config.basePath}/oauth/authorize`)}">
               ${options.formFields}
               <input type="hidden" name="allow" value="false" />
               <button type="submit" class="deny">
@@ -307,10 +346,386 @@ async function resolveResourceTarget(raw: string | undefined): Promise<ResourceT
   }
 }
 
+type ValidatedContinuationRequest =
+  | {
+      valid: true;
+      clientId: string;
+      responseType: string;
+      scope?: string;
+      state?: string;
+      codeChallenge?: string;
+      codeChallengeMethod?: string;
+      resource: string;
+      sessionVersion: string;
+    }
+  | {
+      valid: false;
+      error: string;
+      errorDescription: string;
+    };
+
+async function validateClientRequestForContinuation(
+  params: Record<string, unknown> | undefined,
+  user: AuthorizeUser,
+  redirectUri: string,
+  state?: string,
+): Promise<ValidatedContinuationRequest> {
+  const rawClientId = params?.client_id;
+  if (typeof rawClientId !== 'string' || !rawClientId) {
+    return { valid: false, error: 'invalid_request', errorDescription: 'Missing client_id' };
+  }
+  const clientId = isCimdClientId(rawClientId)
+    ? rawClientId
+    : /^[a-zA-Z0-9_-]+$/.test(rawClientId)
+      ? rawClientId
+      : '';
+  if (!clientId) {
+    return { valid: false, error: 'invalid_request', errorDescription: 'Invalid client_id' };
+  }
+
+  const responseType = typeof params?.response_type === 'string' ? params.response_type : '';
+  if (responseType !== 'code') {
+    return {
+      valid: false,
+      error: 'unsupported_response_type',
+      errorDescription: 'Unsupported response_type',
+    };
+  }
+
+  const rawResource = params?.resource;
+  if (rawResource === undefined || rawResource === '') {
+    return { valid: false, error: 'invalid_request', errorDescription: 'Missing resource' };
+  }
+  if (typeof rawResource !== 'string') {
+    return {
+      valid: false,
+      error: 'invalid_request',
+      errorDescription: 'resource must be a single value',
+    };
+  }
+  if (!rawResource.trim()) {
+    return { valid: false, error: 'invalid_request', errorDescription: 'Missing resource' };
+  }
+  const resource = normalizeResourceUri(rawResource);
+  if (!resource) {
+    return { valid: false, error: 'invalid_target', errorDescription: 'Invalid resource URI' };
+  }
+
+  const rawScope =
+    typeof params?.scope === 'string' && params.scope !== '' ? params.scope : undefined;
+  if (rawScope && !/^[\x21\x23-\x5B\x5D-\x7E ]+$/.test(rawScope)) {
+    return { valid: false, error: 'invalid_scope', errorDescription: 'Invalid scope format' };
+  }
+
+  if (state !== undefined && state !== '' && !/^[\x20-\x7E]+$/.test(state)) {
+    return { valid: false, error: 'invalid_request', errorDescription: 'Invalid state format' };
+  }
+
+  const codeChallenge =
+    typeof params?.code_challenge === 'string' && params.code_challenge !== ''
+      ? params.code_challenge
+      : undefined;
+  const codeChallengeMethod =
+    typeof params?.code_challenge_method === 'string' && params.code_challenge_method !== ''
+      ? params.code_challenge_method
+      : undefined;
+
+  if (codeChallenge && !/^[a-zA-Z0-9_\-=]+$/.test(codeChallenge)) {
+    return {
+      valid: false,
+      error: 'invalid_request',
+      errorDescription: 'Invalid code_challenge format',
+    };
+  }
+  if (codeChallengeMethod && !codeChallenge) {
+    return {
+      valid: false,
+      error: 'invalid_request',
+      errorDescription: 'Missing code_challenge',
+    };
+  }
+  if (codeChallenge && codeChallengeMethod !== 'S256') {
+    return {
+      valid: false,
+      error: 'invalid_request',
+      errorDescription: 'PKCE code_challenge_method must be S256',
+    };
+  }
+
+  const client = await findOAuthClientIncludingCimd(clientId);
+  if (!client || !client.redirectUris.includes(redirectUri)) {
+    return { valid: false, error: 'invalid_client', errorDescription: 'Invalid client' };
+  }
+  if (Array.isArray(client.grants) && !client.grants.includes('authorization_code')) {
+    return {
+      valid: false,
+      error: 'unauthorized_client',
+      errorDescription: 'Client is not authorized for authorization_code grant',
+    };
+  }
+  if (!client.clientSecret && (!codeChallenge || codeChallengeMethod !== 'S256')) {
+    return {
+      valid: false,
+      error: 'invalid_request',
+      errorDescription: 'PKCE with code_challenge_method=S256 is required for public clients',
+    };
+  }
+
+  const oauthConfig = (await getSystemConfigDao().get())?.oauthServer;
+  if (oauthConfig?.requireState === true && !state) {
+    return {
+      valid: false,
+      error: 'invalid_request',
+      errorDescription: 'Missing parameter: `state`',
+    };
+  }
+
+  const allowedScopes = oauthConfig?.allowedScopes || ['read', 'write'];
+  if (resolveConsentScopes(rawScope, allowedScopes).length === 0) {
+    return { valid: false, error: 'invalid_scope', errorDescription: 'Invalid scope' };
+  }
+
+  const currentUser = await resolveUserSession(user);
+  if (!currentUser || !user.sessionVersion || currentUser.suspendedAt !== user.suspendedAt) {
+    return { valid: false, error: 'invalid_grant', errorDescription: 'User no longer exists' };
+  }
+  const sessionVersion = user.sessionVersion;
+
+  if (
+    user.approvalId &&
+    !(await isApprovalGrantValid(
+      { ...user, username: user.username, sessionVersion },
+      client.clientId,
+      resource,
+    ))
+  ) {
+    return { valid: false, error: 'invalid_grant', errorDescription: 'Consent has been revoked' };
+  }
+
+  return {
+    valid: true,
+    clientId,
+    responseType,
+    scope: rawScope,
+    state: state || undefined,
+    codeChallenge,
+    codeChallengeMethod,
+    resource,
+    sessionVersion,
+  };
+}
+
+async function executeOAuthAuthorizeAndRedirect(
+  req: Request,
+  res: Response,
+  oauth: OAuth2Server,
+  oauthRequest: OAuth2Server.Request,
+  oauthResponse: OAuth2Server.Response,
+  user: AuthorizeUser,
+  redirectUri: string,
+  state?: string,
+): Promise<void> {
+  let code;
+  try {
+    code = await oauth.authorize(oauthRequest, oauthResponse, {
+      authenticateHandler: { handle: async () => user },
+    });
+  } catch (error) {
+    // Silent GET authorization must return the same OAuth errors as explicit consent.
+    if (error instanceof Error && 'code' in error) {
+      const redirectUrl = new URL(redirectUri);
+      redirectUrl.searchParams.set('error', error.name || 'server_error');
+      redirectUrl.searchParams.set('error_description', error.message);
+      setIssuerParam(redirectUrl, await resolveIssuer(req));
+      if (state) redirectUrl.searchParams.set('state', state);
+      res.redirect(redirectUrl.toString());
+      return;
+    }
+    throw error;
+  }
+  const redirectUrl = new URL(redirectUri);
+  redirectUrl.searchParams.set('code', code.authorizationCode);
+  setIssuerParam(redirectUrl, await resolveIssuer(req));
+  if (state) redirectUrl.searchParams.set('state', state);
+  res.redirect(redirectUrl.toString());
+}
+
+/**
+ * Issue the MCPHub authorization code after a personal upstream OAuth
+ * continuation finishes and all revalidation checks pass.
+ */
+export async function issueAuthorizationCodeForContinuation(
+  req: Request,
+  res: Response,
+  continuation: PendingPersonalOAuthContinuation,
+  user: AuthenticatedUser,
+): Promise<boolean> {
+  const oauth = getOAuthServer();
+  if (!oauth) {
+    return false;
+  }
+
+  const syntheticBody: Record<string, string> = {
+    client_id: continuation.clientId,
+    redirect_uri: continuation.redirectUri,
+    response_type: continuation.responseType,
+    resource: continuation.resource,
+  };
+  if (continuation.scope) syntheticBody.scope = continuation.scope;
+  if (continuation.state) syntheticBody.state = continuation.state;
+  if (continuation.codeChallenge) syntheticBody.code_challenge = continuation.codeChallenge;
+  if (continuation.codeChallengeMethod) {
+    syntheticBody.code_challenge_method = continuation.codeChallengeMethod;
+  }
+
+  const oauthRequest = new OAuth2Request({
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    method: 'POST',
+    query: {},
+    body: syntheticBody,
+  });
+  const oauthResponse = new OAuth2Response(res);
+
+  await executeOAuthAuthorizeAndRedirect(
+    req,
+    res,
+    oauth,
+    oauthRequest,
+    oauthResponse,
+    {
+      username: user.username,
+      isAdmin: user.isAdmin,
+      sessionVersion: continuation.sessionVersion,
+      suspendedAt: continuation.suspendedAt,
+      ...(continuation.approvalId ? { approvalId: continuation.approvalId } : {}),
+      approvalContext: continuation.approvalContext ?? {
+        redirectUri: continuation.redirectUri,
+        resource: continuation.resource,
+      },
+    },
+    continuation.redirectUri,
+    continuation.state,
+  );
+  return true;
+}
+
 /**
  * GET /oauth/authorize
  * Display authorization page or handle authorization
  */
+async function authorizeAndRedirect(
+  req: Request,
+  res: Response,
+  user: AuthorizeUser,
+  redirectUri: string,
+  state?: string,
+): Promise<void> {
+  const oauth = getOAuthServer()!;
+  const params = (req.method === 'GET' ? req.query : req.body) as
+    | Record<string, unknown>
+    | undefined;
+  const rawResource = typeof params?.resource === 'string' ? params.resource : undefined;
+
+  const personalServer = await resolveSingleServerPersonalOAuthTarget(rawResource, user);
+  if (personalServer) {
+    const existingContext = await PersonalOAuthContext.load(
+      personalServer.name,
+      user.username,
+      personalServer,
+    );
+    if (!hasUsablePersonalOAuthGrant(existingContext)) {
+      const validation = await validateClientRequestForContinuation(
+        params,
+        user,
+        redirectUri,
+        state,
+      );
+      if (!validation.valid) {
+        res.redirect(
+          buildClientErrorRedirectUrl(redirectUri, validation.error, {
+            errorDescription: validation.errorDescription,
+            state: state || undefined,
+            issuer: await resolveIssuer(req),
+          }),
+        );
+        return;
+      }
+
+      const { cookieId, nonce, hash } = createBrowserNonce();
+      const clientContinuation: PendingPersonalOAuthContinuation = {
+        clientId: validation.clientId,
+        redirectUri,
+        responseType: validation.responseType,
+        ...(validation.scope ? { scope: validation.scope } : {}),
+        ...(validation.state ? { state: validation.state } : {}),
+        resource: validation.resource,
+        ...(validation.codeChallenge ? { codeChallenge: validation.codeChallenge } : {}),
+        ...(validation.codeChallengeMethod
+          ? { codeChallengeMethod: validation.codeChallengeMethod }
+          : {}),
+        username: user.username,
+        sessionVersion: validation.sessionVersion,
+        suspendedAt: user.suspendedAt,
+        ...(user.approvalId ? { approvalId: user.approvalId } : {}),
+        ...(user.approvalContext ? { approvalContext: user.approvalContext } : {}),
+        browserNonceHash: hash,
+        expiresAt: Date.now() + PERSONAL_OAUTH_FLOW_TTL_MS,
+      };
+
+      try {
+        const { startPersonalOAuthFlow } = await import('../services/personalOAuthFlowService.js');
+        const started = await startPersonalOAuthFlow(personalServer, user.username, {
+          preserveUsableGrant: true,
+          clientContinuation,
+        });
+        if (!started.alreadyConnected) {
+          if (!started.authorizationUrl) {
+            throw new Error('Missing upstream authorization URL');
+          }
+          setBrowserNonceCookie(req, res, nonce, cookieId);
+          res.redirect(started.authorizationUrl);
+          return;
+        }
+      } catch (error) {
+        const cause = error instanceof Error && 'cause' in error ? error.cause : undefined;
+        logger.error('Failed to start personal upstream OAuth continuation:', {
+          serverName: personalServer.name,
+          username: user.username,
+          error,
+          ...(cause !== undefined ? { cause } : {}),
+        });
+        res.redirect(
+          buildClientErrorRedirectUrl(redirectUri, 'temporarily_unavailable', {
+            errorDescription: 'Unable to prepare personal authorization',
+            state: validation.state,
+            issuer: await resolveIssuer(req),
+          }),
+        );
+        return;
+      }
+    }
+  }
+
+  const request = new OAuth2Request(req);
+  // Both shells submit an empty scope for the configured default permissions.
+  request.query = { ...request.query };
+  request.body = { ...request.body };
+  if (request.query.scope === '') delete request.query.scope;
+  if (request.body.scope === '') delete request.body.scope;
+  const response = new OAuth2Response(res);
+
+  await executeOAuthAuthorizeAndRedirect(
+    req,
+    res,
+    oauth,
+    request,
+    response,
+    user,
+    redirectUri,
+    state,
+  );
+}
+
 export const getAuthorize = async (req: Request, res: Response): Promise<void> => {
   try {
     const oauth = getOAuthServer();
@@ -349,11 +764,12 @@ export const getAuthorize = async (req: Request, res: Response): Promise<void> =
         )
       : undefined;
     // RFC 8707: the resource URI the client wants to access (e.g. which MCP
-    // server). Optional here for compatibility with clients that omit it, but
-    // surfaced on the consent screen when present.
-    const resource = req.query.resource
-      ? validateQueryParam(req.query.resource, 'resource')
-      : undefined;
+    // server). Optional in the spec, but every protected MCP route binds tokens
+    // to its own audience, so an unbound token would be unusable. Whitespace-only
+    // values are trimmed to nothing and rejected with the missing-resource error;
+    // a repeated parameter (parsed as an array) is rejected explicitly.
+    const rawResource = req.query.resource;
+    let resource = typeof rawResource === 'string' ? rawResource.trim() : undefined;
 
     // Validate required parameters
     if (!client_id || !redirect_uri || !response_type) {
@@ -376,6 +792,44 @@ export const getAuthorize = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
+    if (rawResource !== undefined && typeof rawResource !== 'string') {
+      res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'resource must be a single value',
+      });
+      return;
+    }
+
+    // RFC 8707: access tokens are bound to the protected resource they were
+    // issued for. Without a `resource` the issued token can never be presented
+    // to a protected MCP route (which always supplies its own URI), so reject
+    // the request before login, consent, code issuance or token minting.
+    if (!resource) {
+      const issuer = await resolveIssuer(req);
+      res.redirect(
+        buildClientErrorRedirectUrl(redirect_uri as string, 'invalid_request', {
+          errorDescription: 'Missing resource',
+          state: state || undefined,
+          issuer,
+        }),
+      );
+      return;
+    }
+
+    const validResource = normalizeResourceUri(resource);
+    if (!validResource) {
+      const issuer = await resolveIssuer(req);
+      res.redirect(
+        buildClientErrorRedirectUrl(redirect_uri as string, 'invalid_target', {
+          errorDescription: 'Invalid resource URI',
+          state: state || undefined,
+          issuer,
+        }),
+      );
+      return;
+    }
+    resource = validResource;
+
     // RFC 7636 + GHSA-3m7m: public clients (no registered secret) must present
     // an S256 code challenge up front. Confidential clients may omit PKCE.
     if (!client.clientSecret && (!code_challenge || code_challenge_method !== 'S256')) {
@@ -389,7 +843,7 @@ export const getAuthorize = async (req: Request, res: Response): Promise<void> =
     // Check if user is authenticated (including via JWT token)
     let user = (req as any).user;
     if (!user) {
-      const tokenUser = resolveUserFromRequest(req);
+      const tokenUser = await resolveUserFromRequest(req);
       if (tokenUser) {
         (req as any).user = tokenUser;
         user = tokenUser;
@@ -400,10 +854,40 @@ export const getAuthorize = async (req: Request, res: Response): Promise<void> =
     }
 
     if (!user) {
-      // Redirect to login page with return URL
+      // Redirect to login page with return URL. The SPA (and its /login route)
+      // is only served under BASE_PATH, so the login URL must carry the prefix.
       const returnUrl = encodeURIComponent(req.originalUrl);
-      res.redirect(`/login?returnUrl=${returnUrl}`);
+      res.redirect(`${config.basePath}/login?returnUrl=${returnUrl}`);
       return;
+    }
+
+    const consentConfig = (await getSystemConfigDao().get())?.oauthServer;
+    const effectiveScopes = resolveConsentScopes(
+      scope,
+      consentConfig?.allowedScopes || ['read', 'write'],
+    );
+    if (consentConfig?.alwaysShowApprovalScreen === false) {
+      const approval = await findReusableApproval(
+        user,
+        client,
+        redirect_uri,
+        resource || '',
+        effectiveScopes,
+      );
+      if (approval) {
+        await authorizeAndRedirect(
+          req,
+          res,
+          {
+            ...user,
+            approvalId: approval.id,
+            approvalContext: { redirectUri: redirect_uri, resource: resource || '' },
+          },
+          redirect_uri,
+          state,
+        );
+        return;
+      }
     }
 
     const requestToken = typeof req.query.token === 'string' ? req.query.token : '';
@@ -414,10 +898,7 @@ export const getAuthorize = async (req: Request, res: Response): Promise<void> =
     // Get translation function from request (set by i18n middleware)
     const t = (req as any).t || ((key: string) => key);
 
-    const scopes = (scope || 'read write')
-      .split(' ')
-      .filter((s) => s)
-      .map((s) => ({ name: s, description: getScopeDescription(s) }));
+    const scopes = effectiveScopes.map((s) => ({ name: s, description: getScopeDescription(s) }));
 
     const formFields = `
       <input type="hidden" name="client_id" value="${escapeHtml(client_id)}" />
@@ -531,7 +1012,7 @@ export const postAuthorize = async (req: Request, res: Response): Promise<void> 
     // Better Auth session cookie for social-login users — see #815).
     let user = (req as any).user;
     if (!user) {
-      const tokenUser = resolveUserFromRequest(req);
+      const tokenUser = await resolveUserFromRequest(req);
       if (tokenUser) {
         (req as any).user = tokenUser;
         user = tokenUser;
@@ -546,26 +1027,54 @@ export const postAuthorize = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    // Create OAuth request/response
-    const request = new OAuth2Request(req);
-    const response = new OAuth2Response(res);
-
-    // Authorize the request
-    const code = await oauth.authorize(request, response, {
-      authenticateHandler: {
-        handle: async () => user,
-      },
-    });
-
-    // Build redirect URL with authorization code
-    const redirectUrl = new URL(validatedRedirectUri);
-    redirectUrl.searchParams.set('code', code.authorizationCode);
-    setIssuerParam(redirectUrl, issuer);
-    if (state) {
-      redirectUrl.searchParams.set('state', state);
+    // Defensive guard: never mint a code/token without a resource audience even
+    // if a client POSTs the consent decision directly (bypassing GET above).
+    const rawApprovedResource = req.body.resource;
+    if (rawApprovedResource === undefined || rawApprovedResource === '') {
+      res.redirect(
+        buildClientErrorRedirectUrl(validatedRedirectUri, 'invalid_request', {
+          errorDescription: 'Missing resource',
+          state: state || undefined,
+          issuer,
+        }),
+      );
+      return;
+    }
+    if (typeof rawApprovedResource !== 'string') {
+      res.redirect(
+        buildClientErrorRedirectUrl(validatedRedirectUri, 'invalid_request', {
+          errorDescription: 'resource must be a single value',
+          state: state || undefined,
+          issuer,
+        }),
+      );
+      return;
+    }
+    const approvedResource = normalizeResourceUri(rawApprovedResource);
+    if (!approvedResource) {
+      res.redirect(
+        buildClientErrorRedirectUrl(validatedRedirectUri, 'invalid_target', {
+          errorDescription: 'Invalid resource URI',
+          state: state || undefined,
+          issuer,
+        }),
+      );
+      return;
     }
 
-    res.redirect(redirectUrl.toString());
+    await authorizeAndRedirect(
+      req,
+      res,
+      {
+        ...user,
+        approvalContext: {
+          redirectUri: validatedRedirectUri,
+          resource: approvedResource,
+        },
+      },
+      validatedRedirectUri,
+      state,
+    );
   } catch (error) {
     logger.error('Authorization error:', error);
 
@@ -667,7 +1176,21 @@ export const getMetadata = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    const baseUrl = resolveInstallBaseUrl(systemConfig, `${req.protocol}://${req.get('host')}`);
+    const baseUrl = getPublicInstallBaseUrl(req, systemConfig);
+    if (!baseUrl) {
+      res.status(500).json({ error: 'server_error' });
+      return;
+    }
+
+    if (req.params?.issuerPath !== undefined) {
+      const expectedIssuerPath = stripTrailingSlashes(new URL(baseUrl).pathname);
+      const requestedIssuerPath = stripTrailingSlashes(`/${req.params.issuerPath}`);
+      if (!expectedIssuerPath || requestedIssuerPath !== expectedIssuerPath) {
+        res.status(404).json({ error: 'OAuth authorization server metadata not found' });
+        return;
+      }
+    }
+
     const allowedScopes = oauthConfig.allowedScopes || ['read', 'write'];
 
     const metadata: any = {
@@ -689,6 +1212,18 @@ export const getMetadata = async (req: Request, res: Response): Promise<void> =>
     // Add dynamic registration endpoint if enabled
     if (oauthConfig.dynamicRegistration?.enabled) {
       metadata.registration_endpoint = `${baseUrl}/oauth/register`;
+    }
+
+    if (isCimdEnabled(oauthConfig)) {
+      metadata.client_id_metadata_document_supported = true;
+    }
+
+    // RFC 7523 JWT bearer grant with identity assertion grants (ID-JAG). The
+    // grant needs a configured public URL as its audience, so it is advertised
+    // only when one is set.
+    if (resolveJwtBearerConfig(systemConfig).enabled && resolveInstallBaseUrl(systemConfig)) {
+      metadata.grant_types_supported = [...metadata.grant_types_supported, JWT_BEARER_GRANT_TYPE];
+      metadata.authorization_grant_profiles_supported = [ID_JAG_GRANT_PROFILE];
     }
 
     res.json(metadata);
@@ -715,12 +1250,17 @@ export const getProtectedResourceMetadata = async (req: Request, res: Response):
       return;
     }
 
-    const baseUrl = resolveInstallBaseUrl(systemConfig, `${req.protocol}://${req.get('host')}`);
+    const baseUrl = getPublicInstallBaseUrl(req, systemConfig);
+    const resource = getProtectedResourceUrlFromMetadataRequest(req, systemConfig);
+    if (!resource) {
+      res.status(404).json({ error: 'Protected resource not found' });
+      return;
+    }
     const allowedScopes = oauthConfig.allowedScopes || ['read', 'write'];
 
     // Return protected resource metadata according to RFC 9728
     res.json({
-      resource: baseUrl,
+      resource,
       authorization_servers: [baseUrl],
       scopes_supported: allowedScopes,
       bearer_methods_supported: ['header'],

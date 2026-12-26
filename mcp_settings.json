@@ -37,7 +37,20 @@
   },
   "users": [],
   "systemConfig": {
+    "dashboardName": "",
+    "toolPolicies": [],
+    "auth": {
+      "betterAuth": {
+        "providers": {
+          "oidc": {
+            "logoutRedirectUrl": ""
+          }
+        }
+      }
+    },
     "oauthServer": {
+      "alwaysShowApprovalScreen": true,
+      "approvalLifetime": 1209600,
       "enabled": true,
       "accessTokenLifetime": 3600,
       "refreshTokenLifetime": 1209600,

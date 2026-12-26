@@ -1,9 +1,12 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { BrandingProvider } from './contexts/BrandingContext';
 import './index.css';
 // Import the i18n configuration
 import './i18n';
+// Register optional dashboard extension modules before the app renders
+import './extensions/loadExtensions';
 // Setup fetch interceptors
 import './utils/setupInterceptors';
 import { loadRuntimeConfig } from './utils/runtime';
@@ -21,7 +24,9 @@ async function initializeApp() {
     // Start React app
     ReactDOM.createRoot(document.getElementById('root')!).render(
       <React.StrictMode>
-        <App />
+        <BrandingProvider>
+          <App />
+        </BrandingProvider>
       </React.StrictMode>,
     );
   } catch (error) {
@@ -37,7 +42,9 @@ async function initializeApp() {
 
     ReactDOM.createRoot(document.getElementById('root')!).render(
       <React.StrictMode>
-        <App />
+        <BrandingProvider>
+          <App />
+        </BrandingProvider>
       </React.StrictMode>,
     );
   }

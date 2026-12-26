@@ -559,11 +559,29 @@ describe('betterAuthConfig', () => {
     const loadHelper = async () =>
       (await import('../../src/services/betterAuthConfig.js')).isApiAuthExemptPath;
 
+    it('allows public registration without exempting similarly named paths', async () => {
+      const helper = await loadHelper();
+      expect(helper('/auth/register', { basePath: '/api/auth/better' })).toBe(true);
+      expect(helper('/auth/register-admin', { basePath: '/api/auth/better' })).toBe(false);
+    });
+
     it('exempts the login endpoint regardless of the better-auth mount point', async () => {
       const isApiAuthExemptPath = await loadHelper();
 
       expect(isApiAuthExemptPath('/auth/login', { basePath: '/auth' })).toBe(true);
       expect(isApiAuthExemptPath('/auth/login', { basePath: '/api/auth/better' })).toBe(true);
+    });
+
+    it('exempts only the public passkey sign-in endpoints', async () => {
+      const isApiAuthExemptPath = await loadHelper();
+      const config = { basePath: '/api/auth/better' };
+
+      expect(isApiAuthExemptPath('/auth/passkey/options', config)).toBe(true);
+      expect(isApiAuthExemptPath('/auth/passkey/login', config)).toBe(true);
+      // Managing passkeys stays behind the session check
+      expect(isApiAuthExemptPath('/auth/passkeys', config)).toBe(false);
+      expect(isApiAuthExemptPath('/auth/passkeys/registration/options', config)).toBe(false);
+      expect(isApiAuthExemptPath('/auth/passkey/login/extra', config)).toBe(false);
     });
 
     it('exempts better-auth paths mounted under /api using their base path', async () => {

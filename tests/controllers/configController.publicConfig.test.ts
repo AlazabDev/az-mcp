@@ -1,12 +1,16 @@
 import { Request, Response } from 'express';
 
 const getSystemConfigMock = jest.fn();
+const listBrandingMetadataMock = jest.fn();
 const getPermissionsMock = jest.fn();
 const getBetterAuthRuntimeConfigMock = jest.fn();
 
 jest.mock('../../src/dao/DaoFactory.js', () => ({
   getSystemConfigDao: jest.fn(() => ({
     get: getSystemConfigMock,
+  })),
+  getBrandingAssetDao: jest.fn(() => ({
+    listMetadata: listBrandingMetadataMock,
   })),
 }));
 
@@ -29,6 +33,7 @@ describe('ConfigController - getPublicConfig', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    listBrandingMetadataMock.mockResolvedValue({});
 
     mockJson = jest.fn();
     mockRequest = {};
@@ -38,6 +43,37 @@ describe('ConfigController - getPublicConfig', () => {
       status: jest.fn().mockReturnThis(),
     };
   });
+
+  it.each([
+    [undefined, false, false],
+    [false, false, false],
+    [true, false, true],
+    [true, true, false],
+  ])(
+    'publishes effective registration policy (%s, %s)',
+    async (allowRegistration, disablePasswordLogin, expected) => {
+      getSystemConfigMock.mockResolvedValue({ auth: { allowRegistration } });
+      getBetterAuthRuntimeConfigMock.mockResolvedValue({ disablePasswordLogin });
+      await getPublicConfig(mockRequest as Request, mockResponse as Response);
+      expect(mockJson).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ allowRegistration: expected }),
+        }),
+      );
+    },
+  );
+
+  it.each(['Team MCP', '', undefined])(
+    'publishes only the dashboard name for anonymous branding (%s)',
+    async (dashboardName) => {
+      getSystemConfigMock.mockResolvedValue({ dashboardName, install: { npmRegistry: 'secret' } });
+      getBetterAuthRuntimeConfigMock.mockResolvedValue({});
+      await getPublicConfig(mockRequest as Request, mockResponse as Response);
+      const data = mockJson.mock.calls[0][0].data;
+      expect(data.dashboardName).toBe(dashboardName || '');
+      expect(data.install).toBeUndefined();
+    },
+  );
 
   it('uses DAO-backed routing and Better Auth configuration for public config', async () => {
     const systemConfig = {
@@ -85,7 +121,13 @@ describe('ConfigController - getPublicConfig', () => {
     expect(mockJson).toHaveBeenCalledWith({
       success: true,
       data: {
+        dashboardName: '',
+        branding: {
+          logo: null,
+          favicon: null,
+        },
         skipAuth: true,
+        allowRegistration: false,
         permissions: {
           settings: ['manage'],
         },
@@ -145,6 +187,24 @@ describe('ConfigController - getPublicConfig', () => {
         data: expect.objectContaining({
           skipAuth: false,
           permissions: {},
+        }),
+      }),
+    );
+  });
+
+  it('falls back to null branding assets when branding metadata lookup throws', async () => {
+    getSystemConfigMock.mockResolvedValue({ dashboardName: 'Fallback Hub' });
+    getBetterAuthRuntimeConfigMock.mockResolvedValue({});
+    listBrandingMetadataMock.mockRejectedValue(new Error('relation "branding_assets" does not exist'));
+
+    await getPublicConfig(mockRequest as Request, mockResponse as Response);
+
+    expect(mockJson).toHaveBeenCalledWith(
+      expect.objectContaining({
+        success: true,
+        data: expect.objectContaining({
+          dashboardName: 'Fallback Hub',
+          branding: { logo: null, favicon: null },
         }),
       }),
     );

@@ -9,7 +9,7 @@
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/2BJehJZVH5)
 [![GitHub stars](https://img.shields.io/github/stars/samanhappy/mcphub?style=social)](https://github.com/samanhappy/mcphub/stargazers)
 
-[English](README.md) | Français | [中文版](README.zh.md)
+[English](README.md) | Français | [中文版](README.zh.md) | [日本語](README.ja.md) | [Русский](README.ru.md) | [Tiếng Việt](README.vi.md) | [العربية](README.ar.md)
 
 MCPHub offre une manière unifiée de connecter et de gérer plusieurs serveurs MCP, de les organiser en groupes, de contrôler les accès et d'exposer des points de terminaison MCP stables aux clients tels que Claude Code, Cursor, Cherry Studio, OpenWebUI et autres applications compatibles MCP.
 
@@ -20,21 +20,25 @@ MCPHub offre une manière unifiée de connecter et de gérer plusieurs serveurs 
 - **Site web** : [mcphub.app](https://www.mcphub.app/)
 - **Documentation** : [docs.mcphub.app](https://docs.mcphub.app/)
 - **Environnement de démo** : [demo.mcphub.app](https://demo.mcphub.app/)
+- **Édition entreprise** : [MCPHub Enterprise](https://www.mcphub.app/pricing)
 
 ## 🚀 Fonctionnalités
 
 ### Connecter une fois, exposer partout
 
 - **Routage intelligent** ⭐ - Découverte d'outils propulsée par IA utilisant la recherche sémantique vectorielle ([En savoir plus](https://docs.mcphub.app/features/smart-routing))
+- **Mode Code** - Option du routage intelligent : le modèle écrit un court script JavaScript qui recherche et appelle des outils dans un bac à sable et ne renvoie que le résultat final, réduisant les allers-retours et les tokens ([En savoir plus](https://docs.mcphub.app/features/code-mode))
 - **Passerelle MCP unifiée** - Exposez tous les serveurs connectés via des points de terminaison MCP stables, avec des routes pour les groupes et les serveurs individuels
 - **Alias et routage des serveurs** - Définissez des alias et routez les clients vers tous les serveurs, des groupes, un serveur individuel ou le routage intelligent
 - **Prise en charge SSE / Streamable HTTP / stdio** - Connectez des serveurs MCP locaux et distants via les transports pris en charge
+- **Mise en attente de fichiers** - Permet aux outils stdio de recevoir une copie téléversée d'un fichier client ou d'écrire un résultat que le hub sert en téléchargement à usage unique ([En savoir plus](docs/features/file-staging.mdx))
+- **Compétences via MCP** - Importez des compétences dans le tableau de bord et publiez-les pour les clients MCP compatibles ([En savoir plus](docs/features/skills.mdx))
 - **Configuration à chaud** - Ajoutez, supprimez ou mettez à jour les serveurs sans temps d'arrêt
 
 ### Contrôler les accès et les identifiants
 
 - **Identifiants personnels** ⭐ - Associez une clé par utilisateur à un serveur partagé, avec stockage chiffré et processus stdio isolés ([En savoir plus](docs/features/per-user-credentials.mdx))
-- **Authentification et contrôle d'accès** - Utilisez OAuth 2.0, des bearer keys et la visibilité des serveurs ou groupes pour gérer les accès
+- **Authentification et contrôle d'accès** - Utilisez OAuth 2.0, des bearer keys, des clés d'accès (passkeys) et la visibilité des serveurs ou groupes pour gérer les accès
 - **Support OAuth 2.0** ⭐ - Modes client et serveur pour une authentification sécurisée ([En savoir plus](https://docs.mcphub.app/features/oauth))
 - **Connexion sociale** - Support de connexion GitHub et Google via Better Auth (nécessite le mode Base de données)
 - **Gestion des serveurs et des groupes** - Organisez les serveurs en groupes, gérez leur visibilité et contrôlez l'exposition des Tools, Prompts et Resources
@@ -46,6 +50,7 @@ MCPHub offre une manière unifiée de connecter et de gérer plusieurs serveurs 
 - **Tableau de bord Web** - Gérez la configuration et le fonctionnement des serveurs depuis un navigateur
 - **Compression des résultats d'outils** - Réduisez automatiquement les grands résultats texte avant qu'ils n'atteignent les clients
 - **Mode Base de données** - Stockez la configuration dans PostgreSQL pour les environnements de production ([En savoir plus](https://docs.mcphub.app/configuration/database-configuration))
+- **Plusieurs réplicas** - Partagez la configuration PostgreSQL avec affinité des sessions et reconnexion après panne ([Guide](https://docs.mcphub.app/configuration/replicas))
 - **Prêt pour Docker** - Déployez instantanément avec la configuration conteneurisée
 
 ## 🔧 Démarrage rapide
@@ -53,7 +58,7 @@ MCPHub offre une manière unifiée de connecter et de gérer plusieurs serveurs 
 ### Prérequis
 
 - **Docker** (recommandé) — le moyen le plus rapide d'exécuter MCPHub ; toutes les commandes ci-dessous l'utilisent
-- **Node.js** `>=20.0.0` et **pnpm** `10.12.4` — uniquement pour exécuter depuis les sources ou développer localement (voir [Développement local](#développement-local))
+- **Node.js** `>=22.0.0` et **pnpm** `10.34.9` — uniquement pour exécuter depuis les sources ou développer localement (voir [Développement local](#développement-local))
 
 ### Démarrer avec Docker
 
@@ -124,6 +129,8 @@ http://localhost:3000/mcp/$smart    # Routage intelligent
 http://localhost:3000/mcp/$smart/{group}  # Routage intelligent dans un groupe
 ```
 
+Définissez `SMART_ROUTING_PATH=my_smart` pour utiliser `/mcp/my_smart` et `/mcp/my_smart/{group}` sans `$`. Redémarrez pour appliquer ; `/mcp/$smart` reste disponible. Ajoutez `BASE_PATH` avant `/mcp` si configuré. Le segment ne doit correspondre à aucun nom de serveur, nom de groupe ou identifiant de groupe existant.
+
 > **Note de sécurité** : Les points de terminaison MCP nécessitent une authentification par défaut pour éviter toute exposition accidentelle. Pour autoriser l'accès MCP sans authentification, désactivez **Activer l'authentification Bearer** dans la section Clés. **Ignorer l'authentification** n'affecte que la connexion au tableau de bord. À utiliser uniquement dans des environnements de confiance.
 
 📖 Consultez la [Référence API](https://docs.mcphub.app/api-reference) pour la documentation détaillée des points de terminaison.
@@ -137,6 +144,7 @@ http://localhost:3000/mcp/$smart/{group}  # Routage intelligent dans un groupe
 | [Mode Base de données](https://docs.mcphub.app/configuration/database-configuration) | Configuration PostgreSQL pour la production |
 | [OAuth](https://docs.mcphub.app/features/oauth)                                      | Configuration client et serveur OAuth 2.0   |
 | [Routage intelligent](https://docs.mcphub.app/features/smart-routing)                | Découverte d'outils propulsée par IA        |
+| [Mode Code](https://docs.mcphub.app/features/code-mode)                              | Orchestration d'outils en bac à sable JS    |
 | [Guide CLI](https://docs.mcphub.app/features/cli)                                 | Gérer et appeler le hub depuis un terminal  |
 | [Configuration Docker](https://docs.mcphub.app/configuration/docker-setup)           | Guide de déploiement Docker                 |
 
@@ -160,8 +168,18 @@ Le développement local utilise `admin` / `admin123` et stocke sa copie de confi
 - **Backend** : Node.js, Express, TypeScript (ESM)
 - **Frontend** : React, Vite, Tailwind CSS
 - **Stockage** : `mcp_settings.json` (par défaut) ; PostgreSQL via TypeORM avec pgvector pour le Smart Routing
-- **Authentification** : JWT + bcrypt pour les comptes locaux ; bearer keys ; serveur OAuth 2.0 intégré (`@node-oauth/oauth2-server`) ; Better Auth optionnel pour GitHub/Google
+- **Authentification** : JWT + bcrypt pour les comptes locaux, avec clés d'accès (WebAuthn) optionnelles ; bearer keys ; serveur OAuth 2.0 intégré (`@node-oauth/oauth2-server`) ; Better Auth optionnel pour GitHub/Google
 - **Protocole** : Model Context Protocol SDK
+
+## 🏢 MCPHub Enterprise
+
+Vous pouvez déployer et utiliser librement la version open source de MCPHub. MCPHub Enterprise s’adresse aux équipes qui souhaitent affiner les droits d’administration ou intégrer leur fournisseur d’identité.
+
+- **Contrôle d’accès par rôle (RBAC)** — Attribuez les droits d’administration selon les responsabilités de chaque membre.
+- **Fédération d’identités** — Accédez aux services en aval au nom des utilisateurs grâce à l’échange de jetons.
+- **Assistance commerciale** — Contactez le responsable du projet pour une assistance technique, des conseils de déploiement ou un devis distinct pour un développement sur mesure.
+
+[Découvrir MCPHub Enterprise →](https://www.mcphub.app/pricing) · [Consulter la feuille de route →](https://www.mcphub.app/roadmap)
 
 ## 👥 Contribuer
 

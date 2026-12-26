@@ -1,3 +1,4 @@
+import type { SkillsDeliveryMode } from '../../types/hostedSkill.js';
 import {
   Entity,
   Column,
@@ -20,12 +21,22 @@ export class Group {
   @Column({ type: 'text', nullable: true })
   description?: string;
 
+  @Column({ type: 'text', nullable: true })
+  instructions?: string;
+
+  @Column({ type: 'varchar', length: 20, nullable: true })
+  skillsDelivery?: SkillsDeliveryMode;
+
+  @Column({ type: 'varchar', length: 48, nullable: true })
+  pluginName?: string;
+
   @Column({ type: 'simple-json' })
   servers: Array<
     | string
     | {
         name: string;
         alias?: string;
+        preserveToolNames?: boolean;
         tools?: string[] | 'all';
         prompts?: string[] | 'all';
         resources?: string[] | 'all';
@@ -40,7 +51,14 @@ export class Group {
   visibility?: 'private' | 'group' | 'public';
 
   @Column({ type: 'simple-json', nullable: true })
+  sharedWithUserGroups?: string[];
+
+  @Column({ type: 'simple-json', nullable: true })
   sharedWithUsers?: string[];
+
+  // Internal sync ownership; retained when configuration is edited through the dashboard.
+  @Column({ type: 'boolean', default: false })
+  settingsSyncManaged?: boolean;
 
   @CreateDateColumn({ name: 'created_at', type: 'timestamp' })
   createdAt: Date;

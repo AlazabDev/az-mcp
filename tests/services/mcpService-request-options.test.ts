@@ -1,15 +1,26 @@
+let lastClientOptions: any;
 const mockClient = {
   connect: jest.fn().mockResolvedValue(undefined),
   close: jest.fn(),
+  registerCapabilities: jest.fn(),
+  setRequestHandler: jest.fn(),
   getServerCapabilities: jest.fn(() => ({ tools: {} })),
   listTools: jest.fn().mockResolvedValue({ tools: [] }),
   listPrompts: jest.fn().mockResolvedValue({ prompts: [] }),
   listResources: jest.fn().mockResolvedValue({ resources: [] }),
+  listResourceTemplates: jest.fn().mockResolvedValue({ resourceTemplates: [] }),
 };
+
+jest.mock('node:dns/promises', () => ({
+  lookup: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+}));
 
 jest.mock('@modelcontextprotocol/client', () => ({
   ...jest.requireActual('@modelcontextprotocol/client'),
-  Client: jest.fn().mockImplementation(() => mockClient),
+  Client: jest.fn().mockImplementation((_info, options) => {
+    lastClientOptions = options;
+    return mockClient;
+  }),
   SSEClientTransport: jest.fn(),
   StreamableHTTPClientTransport: jest.fn(),
 }));
@@ -106,6 +117,7 @@ import {
   getServerByName,
   initUpstreamServers,
   reconnectServer,
+  waitForServerConnect,
 } from '../../src/services/mcpService.js';
 import { setupClientKeepAlive } from '../../src/services/keepAliveService.js';
 
@@ -247,8 +259,7 @@ describe('mcpService request options defaults', () => {
     ]);
 
     await initUpstreamServers();
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(await waitForServerConnect('flaky-http')).toBe(true);
 
     const serverInfo = getServerByName('flaky-http');
     expect(serverInfo?.status).toBe('disconnected');
@@ -267,7 +278,7 @@ describe('mcpService request options defaults', () => {
     );
   });
 
-  it('re-registers keep-alive when an automatic reconnect attempt fails', async () => {
+  it('passes reconnect failures back to the background scheduler', async () => {
     mockFindAll.mockResolvedValue([
       {
         name: 'flaky-http',
@@ -286,8 +297,7 @@ describe('mcpService request options defaults', () => {
     });
 
     await initUpstreamServers();
-    await Promise.resolve();
-    await Promise.resolve();
+    expect(await waitForServerConnect('flaky-http')).toBe(true);
 
     const reconnectOptions = (setupClientKeepAlive as jest.Mock).mock.calls[0][2];
     mockFindAll.mockRejectedValueOnce(new Error('settings unavailable'));
@@ -296,18 +306,63 @@ describe('mcpService request options defaults', () => {
       'settings unavailable',
     );
 
-    expect(setupClientKeepAlive).toHaveBeenCalledTimes(2);
-    expect(setupClientKeepAlive).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        name: 'flaky-http',
-      }),
-      expect.objectContaining({
-        name: 'flaky-http',
-        enableKeepAlive: true,
-      }),
-      expect.objectContaining({
-        reconnectServer: expect.any(Function),
-      }),
+    // The scheduler owns rescheduling; the lifecycle callback must not add a second timer.
+    expect(setupClientKeepAlive).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves newer list_changed notification updates received before initial discovery finishes', async () => {
+    mockClient.getServerCapabilities.mockReturnValueOnce({
+      tools: {},
+      prompts: {},
+      resources: {},
+    });
+    mockClient.listTools.mockResolvedValueOnce({
+      tools: [{ name: 'old-tool', description: '', inputSchema: { type: 'object' } }],
+    });
+    mockClient.listPrompts.mockResolvedValueOnce({
+      prompts: [{ name: 'old-prompt' }],
+    });
+    let resolveResources!: (value: { resources: Array<{ uri: string; name: string }> }) => void;
+    mockClient.listResources.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveResources = resolve;
+        }),
     );
+
+    mockFindAll.mockResolvedValue([
+      {
+        name: 'racy-server',
+        type: 'stdio',
+        command: 'node',
+        args: ['server.js'],
+        enabled: true,
+      },
+    ]);
+
+    await initUpstreamServers();
+    for (let i = 0; i < 20 && !resolveResources; i++) await Promise.resolve();
+    expect(resolveResources).toBeDefined();
+
+    // While initial resources/list is still pending, notifications deliver a newer
+    // tools list and clear prompts to empty.
+    lastClientOptions.listChanged.tools.onChanged(null, [
+      { name: 'new-tool', description: '', inputSchema: { type: 'object' } },
+    ]);
+    lastClientOptions.listChanged.prompts.onChanged(null, []);
+    lastClientOptions.listChanged.resources.onChanged(null, [
+      { uri: 'test://new', name: 'new-resource' },
+    ]);
+
+    resolveResources({ resources: [{ uri: 'test://old', name: 'old-resource' }] });
+    expect(await waitForServerConnect('racy-server')).toBe(true);
+
+    const serverInfo = getServerByName('racy-server');
+    expect(serverInfo?.status).toBe('connected');
+    expect(serverInfo?.tools.map((tool) => tool.name)).toEqual(['racy-server::new-tool']);
+    expect(serverInfo?.prompts).toEqual([]);
+    expect(serverInfo?.resources).toEqual([
+      expect.objectContaining({ uri: 'test://new', name: 'new-resource' }),
+    ]);
   });
 });

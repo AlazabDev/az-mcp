@@ -10,12 +10,23 @@
  */
 
 import * as client from 'openid-client';
+import { withReplicaLock } from './replicaLock.js';
+import { isReplicaMode } from '../utils/replicaMode.js';
+import { loadServerConfig } from './oauthSettingsStore.js';
+import { expandServerConfig, getServerEnvironment } from './serverConfigEnvironment.js';
+import { createFetchWithProxy, getProxyConfigFromEnv } from './proxy.js';
 import { getSystemConfigDao, getUserDao } from '../dao/index.js';
 import { ServerConfig } from '../types/index.js';
 import { resolveInstallBaseUrl } from '../utils/installBaseUrl.js';
 import { resolvePreferredRedirectUris } from '../utils/oauthRedirectUri.js';
 import { logger } from '../utils/logger.js';
-import { createRedirectValidatingFetch, type FetchLike } from '../utils/ssrf.js';
+import { defaultOfflineScope } from '../utils/oauthAuthorizationParams.js';
+import {
+  assertSafeUrl,
+  createRedirectValidatingFetch,
+  UnsafeUrlError,
+  type FetchLike,
+} from '../utils/ssrf.js';
 import {
   mutateOAuthSettings,
   persistClientCredentials,
@@ -36,11 +47,53 @@ interface RegisteredClientInfo {
 const registeredClients = new Map<string, RegisteredClientInfo>();
 const pendingRegistrations = new Map<string, Promise<RegisteredClientInfo>>();
 
-export const createOAuthFetch = async (serverConfig?: ServerConfig): Promise<FetchLike> => {
+export const createOAuthFetch = async (
+  serverConfig?: ServerConfig,
+  { rejectRedirects = false, explicitAuthorization = false } = {},
+): Promise<FetchLike> => {
   const ownerUser = serverConfig?.owner
     ? await getUserDao().findByUsername(serverConfig.owner)
     : undefined;
-  return createRedirectValidatingFetch(fetch, ownerUser?.isAdmin === true);
+  const allowInternal = ownerUser?.isAdmin === true;
+  const serverId = explicitAuthorization ? serverConfig?.id : undefined;
+  if (explicitAuthorization && serverConfig?.url) {
+    await assertSafeUrl(serverConfig.url, { allowInternal, serverId });
+  }
+  const baseFetch =
+    explicitAuthorization && serverConfig
+      ? createFetchWithProxy(getProxyConfigFromEnv(await getServerEnvironment(serverConfig)))
+      : fetch;
+  const fetchWithTimeout: FetchLike = async (url, init) => {
+    const response = await baseFetch(url, {
+      ...init,
+      signal: init?.signal ?? AbortSignal.timeout(serverConfig?.options?.timeout || 30_000),
+    });
+    if (
+      response.status >= 300 &&
+      response.status < 400 &&
+      (rejectRedirects || (explicitAuthorization && init?.method === 'POST'))
+    )
+      throw new Error('OAuth endpoint redirected');
+    return response;
+  };
+  const safeFetch = createRedirectValidatingFetch(
+    rejectRedirects || explicitAuthorization ? fetchWithTimeout : baseFetch,
+    allowInternal,
+    undefined,
+    undefined,
+    serverId,
+  );
+  if (!explicitAuthorization) return safeFetch;
+  return async (input, init) => {
+    try {
+      return await safeFetch(input, init);
+    } catch (error) {
+      // SDK discovery falls back on missing metadata, but propagates TypeError.
+      if (error instanceof UnsafeUrlError)
+        throw new TypeError('OAuth discovery request blocked by URL policy', { cause: error });
+      throw error;
+    }
+  };
 };
 
 const toOpenIdClientFetch =
@@ -52,24 +105,195 @@ export const removeRegisteredClient = (serverName: string): void => {
   registeredClients.delete(serverName);
 };
 
+const HTTP_TOKEN_CHAR = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]$/;
+const HTTP_TOKEN68_CHAR = /^[A-Za-z0-9\-._~+/]$/;
+
 /**
  * Parse WWW-Authenticate header to extract resource server metadata URL
- * Following RFC9728 Protected Resource Metadata specification
+ * Following RFC9728 Protected Resource Metadata specification (Section 5.1)
  *
- * Example header: WWW-Authenticate: Bearer resource="https://mcp.example.com/.well-known/oauth-protected-resource"
+ * Example header:
+ *   WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"
+ * Also accepts the legacy `resource="..."` parameter as a fallback when `resource_metadata` is absent.
  */
 export const parseWWWAuthenticateHeader = (header: string): string | null => {
-  if (!header || !header.toLowerCase().startsWith('bearer ')) {
+  if (typeof header !== 'string' || !header) {
     return null;
   }
 
-  // Extract resource parameter from WWW-Authenticate header
-  const resourceMatch = header.match(/resource="([^"]+)"/i);
-  if (resourceMatch && resourceMatch[1]) {
-    return resourceMatch[1];
+  const len = header.length;
+  const skipWs = (idx: number): number => {
+    while (idx < len && (header[idx] === ' ' || header[idx] === '\t')) {
+      idx += 1;
+    }
+    return idx;
+  };
+  const readToken = (idx: number): [string, number] => {
+    const start = idx;
+    while (idx < len && HTTP_TOKEN_CHAR.test(header[idx])) {
+      idx += 1;
+    }
+    return [header.slice(start, idx), idx];
+  };
+  const readToken68 = (idx: number): [string, number] => {
+    const start = idx;
+    while (idx < len && HTTP_TOKEN68_CHAR.test(header[idx])) {
+      idx += 1;
+    }
+    if (idx === start) {
+      return ['', start];
+    }
+    while (idx < len && header[idx] === '=') {
+      idx += 1;
+    }
+    return [header.slice(start, idx), idx];
+  };
+  const readQuotedString = (idx: number): [string, number] | null => {
+    idx += 1; // skip opening '"'
+    let out = '';
+    while (idx < len) {
+      const ch = header[idx];
+      if (ch === '\\') {
+        idx += 1;
+        if (idx >= len) {
+          return null;
+        }
+        out += header[idx];
+        idx += 1;
+        continue;
+      }
+      if (ch === '"') {
+        return [out, idx + 1];
+      }
+      out += ch;
+      idx += 1;
+    }
+    return null;
+  };
+
+  let resourceMetadata: string | null = null;
+  let legacyResource: string | null = null;
+  let i = 0;
+
+  while (i < len) {
+    while (i < len && (header[i] === ' ' || header[i] === '\t' || header[i] === ',')) {
+      i += 1;
+    }
+    if (i >= len) {
+      break;
+    }
+
+    const iterStart = i;
+    const [scheme, afterScheme] = readToken(i);
+    if (!scheme) {
+      break;
+    }
+    const isBearer = scheme.toLowerCase() === 'bearer';
+    i = skipWs(afterScheme);
+    if (i >= len) {
+      break;
+    }
+    if (header[i] === ',') {
+      i += 1;
+      continue;
+    }
+    // Scheme must be separated from parameters/token68 by whitespace.
+    if (i === afterScheme) {
+      while (i < len && header[i] !== ',') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // RFC 9110 §11.6.1: a challenge starts with either a single token68 or #auth-param.
+    const [token68, afterToken68] = readToken68(i);
+    if (token68) {
+      const afterToken68Ws = skipWs(afterToken68);
+      if (afterToken68Ws >= len) {
+        i = afterToken68Ws;
+        continue;
+      }
+      if (header[afterToken68Ws] === ',') {
+        i = afterToken68Ws + 1;
+        continue;
+      }
+    }
+
+    while (i < len) {
+      i = skipWs(i);
+      if (i >= len) {
+        break;
+      }
+      if (header[i] === ',') {
+        i += 1;
+        continue;
+      }
+
+      const paramStart = i;
+      const [word, afterWord] = readToken(i);
+      if (!word) {
+        break;
+      }
+      const afterWordWs = skipWs(afterWord);
+
+      if (afterWordWs < len && header[afterWordWs] === '=') {
+        i = skipWs(afterWordWs + 1);
+        let value: string;
+        if (i < len && header[i] === '"') {
+          const quoted = readQuotedString(i);
+          if (!quoted) {
+            return resourceMetadata ?? legacyResource;
+          }
+          [value, i] = quoted;
+        } else {
+          const valStart = i;
+          while (i < len && header[i] !== ',' && header[i] !== ' ' && header[i] !== '\t') {
+            i += 1;
+          }
+          value = header.slice(valStart, i);
+        }
+
+        if (isBearer) {
+          const trimmedValue = value.trim();
+          const paramName = word.toLowerCase();
+          if (trimmedValue) {
+            if (paramName === 'resource_metadata' && resourceMetadata === null) {
+              resourceMetadata = trimmedValue;
+            } else if (paramName === 'resource' && legacyResource === null) {
+              legacyResource = trimmedValue;
+            }
+          }
+        }
+
+        i = skipWs(i);
+        if (i < len && header[i] === ',') {
+          i += 1;
+          continue;
+        }
+        break;
+      }
+
+      if (afterWordWs >= len) {
+        i = afterWordWs;
+        break;
+      }
+      if (header[afterWordWs] === ',') {
+        // token68 parameter followed by next challenge
+        i = afterWordWs + 1;
+        break;
+      }
+
+      // Token followed by whitespace and another token/param: start of the next challenge.
+      i = paramStart;
+      break;
+    }
+
+    if (i === iterStart) {
+      break;
+    }
   }
 
-  return null;
+  return resourceMetadata ?? legacyResource;
 };
 
 /**
@@ -308,32 +532,53 @@ const registerAndPersistClient = async (
       resolveInstallBaseUrl(systemConfig),
     );
 
-    // Determine scopes: priority is metadata.scope > autoDetectedScopes > configured scopes > 'openid'.
+    // Determine scopes: priority is metadata.scope > autoDetectedScopes > configured scopes > none.
     // autoDetectedScopes and serverConfig.oauth.scopes are `string[] | undefined`: `undefined`
     // means "not detected / not configured", while `[]` is a valid, meaningful result (the
     // upstream server published an empty `scopes_supported` list, i.e. it uses no scopes at
-    // all). Checking `.length > 0` instead of `!== undefined` collapses that distinction and
-    // silently falls back to 'openid', which many zero-scope authorization servers reject
-    // outright during dynamic client registration (see #1227).
-    let scopeValue: string;
+    // all), so check `!== undefined`, not `.length > 0` (#1227).
+    let scopeValue: string | undefined;
     if (metadata.scope) {
       scopeValue = metadata.scope;
     } else if (autoDetectedScopes !== undefined) {
       scopeValue = autoDetectedScopes.join(' ');
-    } else if (serverConfig.oauth?.scopes !== undefined) {
-      scopeValue = serverConfig.oauth.scopes.join(' ');
     } else {
-      scopeValue = 'openid';
+      scopeValue = serverConfig.oauth?.scopes?.join(' ');
+    }
+
+    const grantTypes = metadata.grant_types || ['authorization_code', 'refresh_token'];
+    const safeFetch = await createOAuthFetch(serverConfig);
+
+    // The SDK later reuses this client ID, so register the scope it will request.
+    // Registration discovers again, so it must read the document the scope came from.
+    let discoveryAlgorithm: 'oauth2' | 'oidc' | undefined;
+    if (scopeValue === undefined) {
+      try {
+        // Same order as the MCP SDK: oauth-authorization-server first, then openid-configuration
+        // (openid-client alone would try openid-configuration first).
+        const discover = (algorithm: 'oauth2' | 'oidc') =>
+          client.discovery(serverUrl, 'mcphub-temp', undefined, client.None(), {
+            [client.customFetch]: toOpenIdClientFetch(safeFetch),
+            algorithm,
+          });
+        let algorithm: 'oauth2' | 'oidc' = 'oauth2';
+        const issuer = await discover(algorithm).catch(() => discover((algorithm = 'oidc')));
+        // A document without a registration endpoint cannot register; keep the library default then.
+        if (issuer.serverMetadata().registration_endpoint) discoveryAlgorithm = algorithm;
+        scopeValue = defaultOfflineScope(issuer.serverMetadata().scopes_supported, grantTypes);
+      } catch (error) {
+        logger.log('Could not read issuer scopes; registering without a scope', { error });
+      }
     }
 
     const clientMetadata: Partial<client.ClientMetadata> = {
       client_name: metadata.client_name || `MCPHub - ${serverName}`,
-      redirect_uris: redirectUris,
-      grant_types: metadata.grant_types || ['authorization_code', 'refresh_token'],
+      grant_types: grantTypes,
       response_types: metadata.response_types || ['code'],
       token_endpoint_auth_method: metadata.token_endpoint_auth_method || 'client_secret_post',
       scope: scopeValue,
       ...metadata, // Include any additional custom metadata
+      redirect_uris: redirectUris,
     };
 
     logger.log('Registering OAuth client', {
@@ -345,27 +590,33 @@ const registerAndPersistClient = async (
     const clientAuth = dynamicConfig?.initialAccessToken
       ? client.ClientSecretPost(dynamicConfig.initialAccessToken)
       : client.None();
-    const safeFetch = await createOAuthFetch(serverConfig);
 
     const config = await client.dynamicClientRegistration(serverUrl, clientMetadata, clientAuth, {
       [client.customFetch]: toOpenIdClientFetch(safeFetch),
+      algorithm: discoveryAlgorithm,
     });
 
     logger.log('Successfully registered OAuth client', { serverName });
 
     // Extract client ID from the configuration
-    const clientId = (config as any).client_id || (config as any).clientId;
+    const registeredMetadata = config.clientMetadata();
+    const { client_id: clientId, client_secret: clientSecret } = registeredMetadata;
+    if (!clientId) {
+      throw new Error(`Registration for ${serverName} returned no client_id`);
+    }
     logger.log('Registered OAuth client identifier', { serverName, clientId });
 
     // Step 4: Store registered client information
     const clientInfo: RegisteredClientInfo = {
       config,
       clientId,
-      clientSecret: (config as any).client_secret, // Access client secret if available
+      clientSecret,
       registrationAccessToken: (config as any).registrationAccessToken,
       registrationClientUri: (config as any).registrationClientUri,
-      expiresAt: (config as any).client_secret_expires_at
-        ? (config as any).client_secret_expires_at * 1000
+      expiresAt:
+        typeof registeredMetadata.client_secret_expires_at === 'number' &&
+        registeredMetadata.client_secret_expires_at
+        ? registeredMetadata.client_secret_expires_at * 1000
         : undefined,
       metadata: config,
     };
@@ -412,15 +663,15 @@ export const getAuthorizationUrl = async (
     // Generate code challenge for PKCE (required by MCP spec)
     const codeChallenge = await client.calculatePKCECodeChallenge(codeVerifier);
 
-    // Build authorization parameters. See the comment in registerAndPersistClient for why
-    // `!== undefined` (not `.length > 0` / truthiness) is required here.
+    // Build authorization parameters. `scope` is sent only when scopes are configured; `[]` is
+    // sent as an empty scope (#1227).
     const configuredScopes = serverConfig.oauth?.scopes;
     const params: Record<string, string> = {
       redirect_uri: redirectUri,
       state,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
-      scope: configuredScopes !== undefined ? configuredScopes.join(' ') : 'openid',
+      ...(configuredScopes !== undefined && { scope: configuredScopes.join(' ') }),
     };
 
     // Add resource parameter for MCP (RFC8707)
@@ -470,7 +721,10 @@ export const exchangeCodeForToken = async (
 
     await persistTokens(serverName, {
       accessToken: tokens.access_token,
-      refreshToken: tokens.refresh_token ?? undefined,
+      tokenIssuer: clientInfo.config.serverMetadata().issuer,
+      refreshToken: tokens.refresh_token ?? null,
+      accessTokenExpiresAt:
+        tokens.expires_in === undefined ? null : Date.now() + tokens.expires_in * 1000,
     });
 
     return {
@@ -487,7 +741,7 @@ export const exchangeCodeForToken = async (
 /**
  * Refresh access token using refresh token
  */
-export const refreshAccessToken = async (
+const refreshAccessTokenUnlocked = async (
   serverName: string,
   serverConfig: ServerConfig,
   clientInfo: RegisteredClientInfo,
@@ -495,6 +749,11 @@ export const refreshAccessToken = async (
 ): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number }> => {
   try {
     logger.log('Refreshing OAuth access token', { serverName });
+
+    const issuer = clientInfo.config.serverMetadata().issuer;
+    if (!serverConfig.oauth?.tokenIssuer || serverConfig.oauth.tokenIssuer !== issuer) {
+      throw new Error('OAuth issuer unavailable or changed; reauthorize');
+    }
 
     // Prepare refresh token parameters
     const params: Record<string, string> = {};
@@ -511,6 +770,8 @@ export const refreshAccessToken = async (
     await persistTokens(serverName, {
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token ?? undefined,
+      accessTokenExpiresAt:
+        tokens.expires_in === undefined ? null : Date.now() + tokens.expires_in * 1000,
     });
 
     return {
@@ -523,6 +784,25 @@ export const refreshAccessToken = async (
     throw error;
   }
 };
+
+export const refreshAccessToken = (
+  serverName: string,
+  serverConfig: ServerConfig,
+  clientInfo: RegisteredClientInfo,
+  refreshToken: string,
+): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number }> =>
+  withReplicaLock(JSON.stringify(['oauth', serverName, 'shared']), async () => {
+    if (isReplicaMode()) {
+      const latest = await loadServerConfig(serverName);
+      if (!latest) throw new Error('Server no longer exists');
+      const oauth = (await expandServerConfig(latest)).oauth;
+      if (oauth?.refreshToken !== refreshToken) {
+        if (!oauth?.accessToken) throw new Error('OAuth credentials changed; reconnect');
+        return { accessToken: oauth.accessToken, refreshToken: oauth.refreshToken };
+      }
+    }
+    return refreshAccessTokenUnlocked(serverName, serverConfig, clientInfo, refreshToken);
+  });
 
 /**
  * Generate PKCE code verifier
@@ -561,7 +841,7 @@ export const getRegisteredClient = (serverName: string): RegisteredClientInfo | 
  * of through `createOAuthProvider` (which already runs its own pre-registration discovery for
  * the "no oauth block at all" case). Without this, a server pre-registered at startup or via
  * `getServerOAuthToken` with `dynamicRegistration.enabled: true` and no configured scopes would
- * register with the default `scope: 'openid'`, reproducing #1227 in these two call sites too.
+ * register without the discovered scopes, reproducing #1227 in these two call sites too.
  */
 const ensureScopesResolved = async (serverName: string, serverConfig: ServerConfig): Promise<void> => {
   if (!serverConfig.oauth || serverConfig.oauth.scopes !== undefined || !serverConfig.url) {
@@ -589,7 +869,12 @@ export const initializeOAuthForServer = async (
   autoDetectedIssuer?: string,
   autoDetectedScopes?: string[],
 ): Promise<RegisteredClientInfo | null> => {
-  if (!serverConfig.oauth) {
+  // Explicit metadata is consumed by the SDK provider, including registration.
+  if (
+    !serverConfig.oauth ||
+    serverConfig.oauth.enabled === false ||
+    serverConfig.oauth.authorizationServerMetadata
+  ) {
     return null;
   }
 

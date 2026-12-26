@@ -18,7 +18,7 @@ Updates various parts of the system configuration. You only need to provide the 
 
 - **Endpoint**: `/api/system-config`
 - **Method**: `PUT`
-- **Body**: A JSON object containing one or more of the following top-level keys: `routing`, `install`, `smartRouting`, `toolResultCompression`, `mcpRouter`.
+- **Body**: A JSON object containing one or more of the following top-level keys: `routing`, `install`, `smartRouting`, `toolResultCompression`.
 
 #### Routing Configuration (`routing`)
 
@@ -40,11 +40,16 @@ Updates various parts of the system configuration. You only need to provide the 
 
 - `enabled` (boolean): Enable or disable the Smart Routing feature.
 - `dbUrl` (string): The database connection URL for storing embeddings.
+- `embeddingProvider` (string): Embedding provider, such as `openai`, `azure_openai`, or `google_gemini`.
+- `googleCloudProject` (string): Google Cloud project ID for the `google_gemini` provider.
+- `googleCloudLocation` (string): Google Cloud location for the `google_gemini` provider.
 - `llmProviderBaseUrl` (string): The base URL for the OpenAI-compatible API for generating embeddings.
 - `llmProviderApiKey` (string): The API key for the embeddings service.
 - `embeddingModel` (string): The name of the embedding model to use.
 - `embeddingDimensions` (number, optional): The output dimensionality for providers that support configurable dimensions. Leave unset to use the model default. This value also declares the expected storage dimension, but it is only forwarded to the provider as the `dimensions` request parameter for models known to support Matryoshka (MRL) representations, or when `embeddingDimensionsApiPassthrough` is enabled (issue #1131).
 - `embeddingDimensionsApiPassthrough` (boolean, optional, default `false`): When `true`, always forward `embeddingDimensions` to the provider as the `dimensions` request parameter. Non-MRL models/backends (Qwen3-Embedding, BGE, vLLM/sglang) reject the parameter outright; enable only for other MRL-capable models. See also `EMBEDDING_DIMENSIONS_API_PASSTHROUGH`.
+
+When provided, `enabled` must be a boolean and the provider, project, location, and model fields must be strings. Invalid types, including `null`, return HTTP 400.
 
 #### Tool Result Compression Configuration (`toolResultCompression`)
 
@@ -52,15 +57,10 @@ Updates various parts of the system configuration. You only need to provide the 
 - `minTokens` (number): Only compress text blocks at or above this estimated token count. Default: `2000`.
 - `maxOutputTokens` (number): Target token budget for each compressed text block. Default: `1200`.
 - `strategy` (string): Compression strategy. Allowed values: `auto`, `json`, `log`, `search`, `diff`, `text`. Default: `auto`.
+- `binaryPayloadMaxTokens` (number): A text block made mostly of encoded binary data (base64) is never cut; up to this estimated token count it passes unchanged, above it the result becomes `isError: true` asking for smaller reads. Shorter encoded runs inside ordinary output are replaced by an explicit placeholder. Default: `25000`.
+- `excludedServers` (string[]): Server names whose results are never compressed. Default: `[]`.
 
 Compression applies only to successful tool responses. `isError: true` responses and non-text content blocks are returned unchanged. Activity logging records the original upstream output before compression.
-
-#### MCP Router Configuration (`mcpRouter`)
-
-- `apiKey` (string): The API key for the MCP Router service.
-- `referer` (string): The referer header to use for MCP Router requests.
-- `title` (string): The title to display for this instance on MCP Router.
-- `baseUrl` (string): The base URL for the MCP Router API.
 
 - **Request Example**:
   ```json

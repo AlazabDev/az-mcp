@@ -9,31 +9,67 @@ import { createVectorIndex } from '../services/vectorSearchService.js';
 import { isRetryableDbError } from '../utils/dbRetry.js';
 import { withTimeout } from '../utils/withTimeout.js';
 import { logger } from '../utils/logger.js';
+import { scopedDataSource } from './transactionContext.js';
 
 // Connection pool and retry configuration
+/**
+ * Reads a DB timeout in ms from the environment. An unset, blank or malformed
+ * value (`abc`, or `5s`, which parseInt would read as 5 ms) falls back to the
+ * default, so a typo cannot leave reconnection unbounded. An explicit integer,
+ * including zero or a negative value, is kept as written.
+ */
+export const readTimeoutEnv = (
+  name: string,
+  fallback: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number => {
+  const raw = env[name]?.trim();
+  return raw && /^[+-]?\d+$/.test(raw) ? Number(raw) : fallback;
+};
+
+/**
+ * Reads a whole-number DB setting from the environment. An unset, blank,
+ * malformed, or out-of-range value falls back to the default. parseInt would
+ * accept `10abc` as 10 and `abc` as NaN, which can stall the pool or turn the
+ * health check into a tight loop.
+ */
+export const readPositiveIntEnv = (
+  name: string,
+  fallback: number,
+  env: NodeJS.ProcessEnv = process.env,
+  min = 1,
+): number => {
+  const raw = env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= min ? parsed : fallback;
+};
+
 const CONNECTION_CONFIG = {
   // Connection pool settings
-  poolSize: parseInt(process.env.DB_POOL_SIZE || '10', 10),
-  poolIdleTimeout: parseInt(process.env.DB_POOL_IDLE_TIMEOUT || '30000', 10), // 30 seconds
-  connectionTimeout: parseInt(process.env.DB_CONNECTION_TIMEOUT || '60000', 10), // 60 seconds
+  poolSize: readPositiveIntEnv('DB_POOL_SIZE', 10),
+  poolIdleTimeout: readTimeoutEnv('DB_POOL_IDLE_TIMEOUT', 30000), // 30 seconds
+  connectionTimeout: readTimeoutEnv('DB_CONNECTION_TIMEOUT', 60000), // 60 seconds
 
   // Automatic reconnection settings
-  maxConnectionRetries: parseInt(process.env.DB_MAX_CONNECTION_RETRIES || '5', 10),
-  connectionRetryDelayMs: parseInt(process.env.DB_CONNECTION_RETRY_DELAY || '3000', 10),
+  maxConnectionRetries: readPositiveIntEnv('DB_MAX_CONNECTION_RETRIES', 5, process.env, 0),
+  connectionRetryDelayMs: readPositiveIntEnv('DB_CONNECTION_RETRY_DELAY', 3000),
   // Bounds pool teardown during reconnection. pg-pool's end() only completes
   // once every client is returned, so a client stuck in an open transaction
   // (idle in transaction) would otherwise wedge reconnection forever (#1205).
-  destroyTimeout: parseInt(process.env.DB_DESTROY_TIMEOUT || '15000', 10), // 15 seconds
+  destroyTimeout: readTimeoutEnv('DB_DESTROY_TIMEOUT', 15000), // 15 seconds
 
   // Postgres-side safety valves (0 = use PostgreSQL defaults / disabled). Set
   // per-connection via the startup packet so a hung query or a session left in
   // `idle in transaction` cannot hold a pooled connection indefinitely.
-  statementTimeout: parseInt(process.env.DB_STATEMENT_TIMEOUT || '0', 10),
-  idleInTransactionSessionTimeout: parseInt(process.env.DB_IDLE_IN_TRANSACTION_TIMEOUT || '0', 10),
+  statementTimeout: readTimeoutEnv('DB_STATEMENT_TIMEOUT', 0),
+  idleInTransactionSessionTimeout: readTimeoutEnv('DB_IDLE_IN_TRANSACTION_TIMEOUT', 0),
 
   // Health check settings
-  healthCheckIntervalMs: parseInt(process.env.DB_HEALTH_CHECK_INTERVAL || '30000', 10), // 30 seconds
-  healthCheckQueryTimeout: parseInt(process.env.DB_HEALTH_CHECK_QUERY_TIMEOUT || '5000', 10), // 5 seconds
+  healthCheckIntervalMs: readPositiveIntEnv('DB_HEALTH_CHECK_INTERVAL', 30000), // 30 seconds
+  healthCheckQueryTimeout: readTimeoutEnv('DB_HEALTH_CHECK_QUERY_TIMEOUT', 5000), // 5 seconds
   enableHealthCheck: process.env.DB_ENABLE_HEALTH_CHECK !== 'false',
 };
 
@@ -43,6 +79,32 @@ let isHealthy = false;
 let lastHealthCheckError: Error | null = null;
 let reconnectionInProgress = false;
 let reconnectionPromise: Promise<DataSource> | null = null;
+const databaseCloseHooks = new Set<() => Promise<void> | void>();
+const databaseOpenHooks = new Set<() => Promise<void> | void>();
+
+export const registerDatabaseCloseHook = (hook: () => Promise<void> | void): (() => void) => {
+  databaseCloseHooks.add(hook);
+  return () => {
+    databaseCloseHooks.delete(hook);
+  };
+};
+
+export const registerDatabaseOpenHook = (hook: () => Promise<void> | void): (() => void) => {
+  databaseOpenHooks.add(hook);
+  return () => {
+    databaseOpenHooks.delete(hook);
+  };
+};
+
+const runDatabaseOpenHooks = async (): Promise<void> => {
+  for (const hook of databaseOpenHooks) {
+    try {
+      await hook();
+    } catch (hookError) {
+      logger.warn('Database open hook failed:', hookError);
+    }
+  }
+};
 
 // Helper function to create required PostgreSQL extensions
 const createRequiredExtensions = async (dataSource: DataSource): Promise<void> => {
@@ -102,7 +164,7 @@ const getDefaultConfig = async (): Promise<DataSourceOptions> => {
   return {
     type: 'postgres',
     url: await getDatabaseUrl(),
-    synchronize: true,
+    synchronize: process.env.DB_SYNCHRONIZE !== 'false',
     entities: entities,
     subscribers: [VectorEmbeddingSubscriber],
     // Connection pool configuration for better resilience
@@ -158,8 +220,10 @@ export const getAppDataSource = (): DataSource => {
   if (!appDataSource) {
     throw new Error('Database not initialized. Call initializeDatabase() first.');
   }
-  return appDataSource;
+  return scopedDataSource(appDataSource);
 };
+
+export const isDatabaseInitialized = (): boolean => Boolean(appDataSource?.isInitialized);
 
 // Reconnect the database using the current DataSource configuration
 export const reconnectDatabase = async (): Promise<DataSource> => {
@@ -196,6 +260,8 @@ export const initializeDatabase = async (): Promise<DataSource> => {
     isHealthy = true;
     startHealthCheck();
 
+    await runDatabaseOpenHooks();
+
     return result;
   } catch (error) {
     // Reset the promise on error so initialization can be retried
@@ -216,6 +282,9 @@ const performDatabaseInitialization = async (): Promise<DataSource> => {
       // Register the vector type with TypeORM
       await initializeWithGroupNameCheck(appDataSource);
       registerPostgresVectorType(appDataSource);
+
+      // Serving replicas never run DDL; schema preparation is a separate deployment job.
+      if (process.env.DB_SYNCHRONIZE === 'false') return appDataSource;
 
       // Create required PostgreSQL extensions
       await createRequiredExtensions(appDataSource);
@@ -436,6 +505,7 @@ export const getDatabaseHealth = (): {
 
 // Perform a health check on the database connection
 export const checkDatabaseHealth = async (): Promise<boolean> => {
+  if (reconnectionInProgress) return false;
   if (!appDataSource) {
     isHealthy = false;
     lastHealthCheckError = new Error('Database not initialized');
@@ -527,6 +597,7 @@ const attemptReconnection = (): Promise<DataSource> => {
 
   const promise = (async () => {
     reconnectionInProgress = true;
+    isHealthy = false;
     logger.log('[DB Reconnect] Starting reconnection attempt...');
 
     try {
@@ -559,6 +630,9 @@ const attemptReconnection = (): Promise<DataSource> => {
 
       let lastError: Error | null = null;
       for (let attempt = 1; attempt <= CONNECTION_CONFIG.maxConnectionRetries; attempt++) {
+        const attemptSource = dataSource;
+        const attemptOptions = { ...dataSource.options };
+        let initialization: Promise<void> = Promise.resolve();
         try {
           logger.log(
             `[DB Reconnect] Connection attempt ${attempt}/${CONNECTION_CONFIG.maxConnectionRetries}...`,
@@ -568,33 +642,43 @@ const attemptReconnection = (): Promise<DataSource> => {
           // transaction and can block on locks held by live traffic, leaving a
           // connection stuck in `idle in transaction` and blocking pool
           // teardown. The schema is already synchronized from startup (#1205).
-          await initializeWithGroupNameCheck(dataSource, { skipSynchronize: true });
+          initialization = initializeWithGroupNameCheck(attemptSource, { skipSynchronize: true });
+          await withTimeout(
+            initialization,
+            CONNECTION_CONFIG.connectionTimeout,
+            `[DB Reconnect] initialization timed out after ${CONNECTION_CONFIG.connectionTimeout}ms`,
+          );
           registerPostgresVectorType(dataSource);
           appDataSource = dataSource;
 
           logger.log('[DB Reconnect] Successfully reconnected to database');
           isHealthy = true;
           lastHealthCheckError = null;
+          await runDatabaseOpenHooks();
           return dataSource;
         } catch (error) {
           lastError = error instanceof Error ? error : new Error(String(error));
           logger.warn(`[DB Reconnect] Attempt ${attempt} failed: ${lastError.message}`);
 
-          if (dataSource.isInitialized) {
-            try {
-              await withTimeout(
-                dataSource.destroy(),
-                CONNECTION_CONFIG.destroyTimeout,
-                `[DB Reconnect] Cleanup destroy() timed out after ${CONNECTION_CONFIG.destroyTimeout}ms`,
-              );
-            } catch (destroyError: any) {
-              logger.warn(
-                '[DB Reconnect] Error cleaning up partially initialized connection:',
-                destroyError.message,
-              );
-              dataSource = new DataSource({ ...dataSource.options });
-              appDataSource = dataSource;
-            }
+          // A timed-out initialization still runs. Isolate it, preserve the original
+          // options, and dispose it even if it only finishes after the next retry.
+          dataSource = new DataSource(attemptOptions);
+          appDataSource = dataSource;
+          try {
+            await withTimeout(
+              initialization
+                .catch(() => {})
+                .then(async () => {
+                  if (attemptSource.isInitialized) await attemptSource.destroy();
+                }),
+              CONNECTION_CONFIG.destroyTimeout,
+              `[DB Reconnect] Cleanup timed out after ${CONNECTION_CONFIG.destroyTimeout}ms`,
+            );
+          } catch (destroyError: any) {
+            logger.warn(
+              '[DB Reconnect] Error cleaning up partially initialized connection:',
+              destroyError.message,
+            );
           }
 
           if (attempt < CONNECTION_CONFIG.maxConnectionRetries) {
@@ -630,6 +714,14 @@ const attemptReconnection = (): Promise<DataSource> => {
 export const closeDatabase = async (): Promise<void> => {
   // Stop health checks first
   stopHealthCheck();
+
+  for (const hook of databaseCloseHooks) {
+    try {
+      await hook();
+    } catch (error) {
+      logger.warn('Database close hook failed:', error);
+    }
+  }
 
   if (appDataSource && appDataSource.isInitialized) {
     await appDataSource.destroy();

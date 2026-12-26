@@ -3,6 +3,7 @@ import { EventEmitter } from 'events';
 import * as os from 'os';
 import * as process from 'process';
 import { safeStringify } from '../utils/serialization.js';
+import { getServerLogContext, getToolLogContext } from '../utils/serverLogContext.js';
 
 interface LogEntry {
   timestamp: number;
@@ -10,6 +11,10 @@ interface LogEntry {
   source: string;
   message: string;
   processId?: string;
+  // Upstream server the entry was written for; absent for hub-wide entries.
+  serverName?: string;
+  // Upstream tool the entry was written for; absent outside tool calls.
+  toolName?: string;
 }
 
 export interface EmbeddingSyncProgressPayload {
@@ -66,11 +71,36 @@ const levelColors = {
   debug: colors.cyan,
 };
 
+const singleLine = (value: string): string =>
+  value
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+
 // Maximum number of logs to keep in memory
 const MAX_LOGS = 1000;
 
+// Entries kept per upstream server on top of the shared buffer, so a busy hub
+// cannot push one server's history out. `0` turns the per-server buffers off.
+const DEFAULT_MAX_LOGS_PER_SERVER = 100;
+
+// Entries kept across all per-server buffers, however many servers there are
+// and whatever the per-server limit is.
+const MAX_SERVER_LOGS_TOTAL = 20_000;
+
+const resolveMaxLogsPerServer = (): number => {
+  const raw = process.env.MCPHUB_SERVER_LOG_LIMIT;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_MAX_LOGS_PER_SERVER;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : DEFAULT_MAX_LOGS_PER_SERVER;
+};
+
 class LogService {
   private logs: LogEntry[] = [];
+  private serverLogs = new Map<string, LogEntry[]>();
+  private serverLogCount = 0;
+  private maxLogsPerServer = resolveMaxLogsPerServer();
   private logEmitter = new EventEmitter();
   private mainProcessId: string;
   private hostname: string;
@@ -114,6 +144,7 @@ class LogService {
   // Override console methods to capture logs
   private overrideConsole() {
     const originalConsoleLog = console.log;
+    const originalConsoleInfo = console.info;
     const originalConsoleError = console.error;
     const originalConsoleWarn = console.warn;
     const originalConsoleDebug = console.debug;
@@ -126,9 +157,9 @@ class LogService {
     ) => {
       const firstArg = args.length > 0 ? this.formatArgument(args[0]) : { text: '' };
       const remainingArgs = args.slice(1).map((arg) => this.formatArgument(arg).text);
-      const combinedMessage = [firstArg.text, ...remainingArgs].join(' ');
-      const source = firstArg.source || 'main';
-      const processId = firstArg.processId;
+      const combinedMessage = singleLine([firstArg.text, ...remainingArgs].join(' '));
+      const source = singleLine(firstArg.source || 'main');
+      const processId = firstArg.processId && singleLine(firstArg.processId);
       this.addLog(type, source, combinedMessage, processId);
       originalMethod.apply(console, [
         this.formatLogMessage(type, source, combinedMessage, processId),
@@ -137,6 +168,10 @@ class LogService {
 
     console.log = (...args: any[]) => {
       handleConsoleMethod('info', originalConsoleLog, ...args);
+    };
+
+    console.info = (...args: any[]) => {
+      handleConsoleMethod('info', originalConsoleInfo, ...args);
     };
 
     console.error = (...args: any[]) => {
@@ -162,13 +197,13 @@ class LogService {
     if (typeof arg === 'object') {
       if (arg instanceof Error) {
         try {
-          return { text: safeStringify(arg, 2) };
+          return { text: safeStringify(arg) };
         } catch (e) {
           return { text: arg.stack ?? `${arg.name}: ${arg.message}` };
         }
       }
       try {
-        return { text: safeStringify(arg, 2) };
+        return { text: safeStringify(arg) };
       } catch (e) {
         return { text: String(arg) };
       }
@@ -178,7 +213,7 @@ class LogService {
     const argStr = String(arg);
 
     // Check for patterns like [processId] [source] message or [processId] [source-processId] message
-    const structuredPattern = /^\s*\[([^\]]+)\]\s*\[([^\]]+)\]\s*(.*)/;
+    const structuredPattern = /^\s*\[([^\]]+)\]\s*\[([^\]]+)\][ \t]*([\s\S]*)/;
     const match = argStr.match(structuredPattern);
 
     if (match) {
@@ -217,12 +252,16 @@ class LogService {
     message: string,
     processId?: string,
   ) {
+    const serverName = getServerLogContext();
+    const toolName = getToolLogContext();
     const log: LogEntry = {
       timestamp: Date.now(),
       type,
       source,
       message,
       processId: processId || this.mainProcessId,
+      ...(serverName ? { serverName } : {}),
+      ...(toolName ? { toolName } : {}),
     };
 
     this.logs.push(log);
@@ -232,14 +271,60 @@ class LogService {
       this.logs.shift();
     }
 
+    if (serverName && this.maxLogsPerServer > 0) {
+      this.addServerLog(serverName, log);
+    }
+
     // Emit the log event for SSE subscribers
     this.logEmitter.emit('log', log);
     this.logEmitter.emit('stream-event', { type: 'log', log } satisfies LogStreamEvent);
   }
 
-  // Get all logs
-  public getLogs(): LogEntry[] {
-    return this.logs;
+  private addServerLog(serverName: string, log: LogEntry): void {
+    let serverLogs = this.serverLogs.get(serverName);
+    if (!serverLogs) {
+      serverLogs = [];
+      this.serverLogs.set(serverName, serverLogs);
+    }
+    serverLogs.push(log);
+    if (serverLogs.length > this.maxLogsPerServer) {
+      serverLogs.shift();
+      return;
+    }
+
+    this.serverLogCount += 1;
+    if (this.serverLogCount > MAX_SERVER_LOGS_TOTAL) {
+      // Take from the longest history, so quiet servers keep theirs.
+      let [longestName, longest] = [serverName, serverLogs];
+      for (const [name, logs] of this.serverLogs) {
+        if (logs.length > longest.length) [longestName, longest] = [name, logs];
+      }
+      longest.shift();
+      if (longest.length === 0) this.serverLogs.delete(longestName);
+      this.serverLogCount -= 1;
+    }
+  }
+
+  // Drop the per-server logs of every server not listed, such as removed ones.
+  // Their entries in the shared buffer age out as usual.
+  public retainServerLogs(serverNames: Iterable<string>): void {
+    const retained = new Set(serverNames);
+    for (const [name, logs] of this.serverLogs) {
+      if (retained.has(name)) continue;
+      this.serverLogs.delete(name);
+      this.serverLogCount -= logs.length;
+    }
+  }
+
+  // Get all logs, or only those written for one upstream server
+  public getLogs(serverName?: string): LogEntry[] {
+    if (serverName === undefined) {
+      return this.logs;
+    }
+    if (this.maxLogsPerServer === 0) {
+      return this.logs.filter((log) => log.serverName === serverName);
+    }
+    return [...(this.serverLogs.get(serverName) ?? [])];
   }
 
   // Subscribe to log events
@@ -264,6 +349,8 @@ class LogService {
   // Clear all logs
   public clearLogs(): void {
     this.logs = [];
+    this.serverLogs.clear();
+    this.serverLogCount = 0;
     this.logEmitter.emit('clear');
   }
 }

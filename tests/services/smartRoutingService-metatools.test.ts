@@ -20,6 +20,7 @@ jest.mock('../../src/utils/smartRouting.js', () => ({
 }));
 
 jest.mock('../../src/dao/index.js', () => ({
+  getSystemConfigDao: jest.fn(() => ({ get: async () => ({}) })),
   getServerDao: jest.fn(() => ({
     findById: jest.fn(),
     findAll: jest.fn(() => Promise.resolve([])),
@@ -216,5 +217,68 @@ describe('search_tools server list', () => {
     (getServersInGroup as jest.Mock).mockResolvedValue([]);
 
     expect(await serverList('$smart/empty')).toBe('Available servers: ');
+  });
+});
+
+describe('healthy server roster in meta-tool descriptions', () => {
+  const server = (name: string, fields: Record<string, unknown>) => ({
+    name,
+    enabled: true,
+    error: null,
+    instructions: '',
+    tools: [],
+    prompts: [],
+    resources: [],
+    createTime: 0,
+    ...fields,
+  });
+
+  const rosterServers = [
+    server('live', { status: 'connected', config: { tags: ['live-tag'] } }),
+    server('idle', { status: 'disconnected', config: { startOnDemand: true } }),
+    server('broken', {
+      status: 'disconnected',
+      error: 'Failed to start on-demand server: spawn ENOENT',
+      config: { startOnDemand: true, tags: ['broken-tag'] },
+    }),
+  ];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockGetSmartRoutingConfig.mockResolvedValue({
+      progressiveDisclosure: false,
+      codeMode: { enabled: true, readOnlyVariantEnabled: true },
+    });
+    initSmartRoutingService(
+      () => rosterServers as any,
+      jest.fn(async (_serverName, tools) => tools),
+      jest.fn(async (_group, _serverName, tools) => tools),
+    );
+  });
+
+  it('omits an on-demand server whose last start failed from every roster', async () => {
+    const tools = await getSmartRoutingMetaToolDefinitions(undefined, false);
+    const withRoster = tools.filter((tool) => tool.description.includes('Available servers:'));
+
+    expect(withRoster.map((tool) => tool.name)).toEqual([
+      'search_tools',
+      'execute_code',
+      'execute_code_read',
+    ]);
+    for (const tool of withRoster) {
+      expect(tool.description).toContain('Available servers: live, idle');
+      expect(tool.description).toContain('Available tags: live-tag');
+      expect(tool.description).not.toContain('broken');
+    }
+  });
+
+  it('applies the same filter to a group-scoped route', async () => {
+    (getServersInGroup as jest.Mock).mockResolvedValue(['idle', 'broken']);
+
+    const tools = await getSmartRoutingMetaToolDefinitions('$smart/team', false);
+    const executeCode = tools.find((tool) => tool.name === 'execute_code')!;
+
+    expect(executeCode.description).toContain('Available servers: idle');
+    expect(executeCode.description).not.toContain('broken');
   });
 });
