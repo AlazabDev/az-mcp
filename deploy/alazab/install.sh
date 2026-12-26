@@ -88,8 +88,13 @@ if node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1]));proc
 fi
 
 say "Installing packages and building"
-corepack pnpm install --frozen-lockfile
-corepack pnpm build
+# package.json scripts call plain "pnpm". Put the project's pinned version first in PATH,
+# so a different global pnpm on the server is never picked up.
+SHIMS="$HOME/.cache/az-mcp/bin"
+mkdir -p "$SHIMS"
+corepack enable --install-directory "$SHIMS" pnpm
+PATH="$SHIMS:$PATH" pnpm install --frozen-lockfile
+PATH="$SHIMS:$PATH" pnpm build
 node scripts/verify-dist.js
 
 say "Starting az-mcp on 127.0.0.1:$PORT"
