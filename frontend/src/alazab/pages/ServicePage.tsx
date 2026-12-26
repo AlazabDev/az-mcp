@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router-dom';
 import { FolderOpen, RefreshCw, Search, Server as ServerIcon } from 'lucide-react';
 import { alazabServices } from '@/data/alazabServices';
@@ -21,7 +22,8 @@ const matchesService = (server: Server, serviceId: string): boolean => {
     (target === 'mcp-app' && serverTokens.includes('mcp') && serverTokens.includes('app'));
 };
 
-const AlazabServicePage: React.FC = () => {
+const ServicePage: React.FC = () => {
+  const { t } = useTranslation();
   const { serviceId } = useParams<{ serviceId: string }>();
   const service = alazabServices.find((item) => item.id === serviceId);
   const {
@@ -50,7 +52,7 @@ const AlazabServicePage: React.FC = () => {
         ? await updateGroupServers(serviceGroup.id, [...managedNames, name])
         : await createGroup(groupName, `Alazab service: ${serviceId}`, [name]);
       if (!updated || (!serviceGroup && 'success' in updated && !updated.success)) {
-        setMappingError('Could not save service association. Check group permissions.');
+        setMappingError(t('alazab.service.attachFailed'));
       }
       refreshGroups();
     } catch (error) {
@@ -68,7 +70,7 @@ const AlazabServicePage: React.FC = () => {
         serviceGroup.id,
         managedNames.filter((value) => value !== name),
       );
-      if (!updated) setMappingError('Could not remove service association.');
+      if (!updated) setMappingError(t('alazab.service.detachFailed'));
       refreshGroups();
     } catch (error) {
       setMappingError(error instanceof Error ? error.message : String(error));
@@ -95,7 +97,7 @@ const AlazabServicePage: React.FC = () => {
     try {
       const full = await handleServerEdit(server);
       if (full) setEditingServer(full as Server);
-      else setActionError('Could not load the current server configuration.');
+      else setActionError(t('alazab.service.editFailed'));
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -106,8 +108,8 @@ const AlazabServicePage: React.FC = () => {
 
   if (!service) {
     return <div className="hub-card hub-card-pad">
-      <h1 className="hub-h1">Unknown integration</h1>
-      <Link to="/servers" className="hub-btn mt-4">MCP servers</Link>
+      <h1 className="hub-h1">{t('alazab.service.unknown')}</h1>
+      <Link to="/servers" className="hub-btn mt-4">{t('nav.servers')}</Link>
     </div>;
   }
 
@@ -121,45 +123,45 @@ const AlazabServicePage: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <FolderOpen size={24} style={{ color: '#FFB900' }} />
-            <h1 className="hub-h1">{service.label} — MCP Management</h1>
+            <h1 className="hub-h1">{service.label}</h1>
           </div>
-          <p className="hub-sub">{service.description} · /mnt/mcp/{service.id}</p>
+          <p className="hub-sub">{t(`alazab.serviceInfo.${service.id}`, { defaultValue: service.description })}</p>
         </div>
         <div className="flex items-center gap-2">
           <button type="button" className="hub-btn" onClick={triggerRefresh}>
-            <RefreshCw size={14} /> Refresh
+            <RefreshCw size={14} /> {t('alazab.service.refresh')}
           </button>
           <AddServerForm onAdd={handleServerAdd} />
         </div>
       </header>
 
       <div className="grid gap-3 sm:grid-cols-3">
-        <div className="hub-card hub-card-pad"><div className="hub-sub">Registered servers</div><div className="text-2xl font-semibold">{matchingServers.length}</div></div>
-        <div className="hub-card hub-card-pad"><div className="hub-sub">Connected</div><div className="text-2xl font-semibold">{connected}</div></div>
-        <div className="hub-card hub-card-pad"><div className="hub-sub">Discovered tools</div><div className="text-2xl font-semibold">{toolCount}</div></div>
+        <div className="hub-card hub-card-pad"><div className="hub-sub">{t('alazab.service.registered')}</div><div className="text-2xl font-semibold">{matchingServers.length}</div></div>
+        <div className="hub-card hub-card-pad"><div className="hub-sub">{t('alazab.service.connected')}</div><div className="text-2xl font-semibold">{connected}</div></div>
+        <div className="hub-card hub-card-pad"><div className="hub-sub">{t('alazab.service.tools')}</div><div className="text-2xl font-semibold">{toolCount}</div></div>
       </div>
 
       <div className="hub-card hub-card-pad flex flex-wrap items-center gap-3">
         <Search size={16} style={{ color: 'var(--hub-ink-3)' }} />
-        <input aria-label="Search servers in this integration" className="hub-input max-w-sm" placeholder="Search registered MCP servers" value={search} onChange={(e) => setSearch(e.target.value)} />
-        <select aria-label="Assign an existing MCP server to this service" className="hub-input max-w-xs" value="" disabled={mappingBusy} onChange={(e) => { void assignServer(e.target.value); }}><option value="">Attach registered server...</option>{allServers.filter((server) => !matchingServers.some((entry) => entry.name === server.name)).map((server) => <option key={server.name} value={server.name}>{server.name}</option>)}</select>
-        <Link to="/groups" className="hub-btn">MCP groups</Link>
-        <Link to="/connections/chatgpt" className="hub-btn">AI client connections</Link>
+        <input aria-label={t('alazab.service.search')} className="hub-input max-w-sm" placeholder={t('alazab.service.search')} value={search} onChange={(e) => setSearch(e.target.value)} />
+        <select aria-label={t('alazab.service.attach')} className="hub-input max-w-xs" value="" disabled={mappingBusy} onChange={(e) => { void assignServer(e.target.value); }}><option value="">{t('alazab.service.attach')}</option>{allServers.filter((server) => !matchingServers.some((entry) => entry.name === server.name)).map((server) => <option key={server.name} value={server.name}>{server.name}</option>)}</select>
+        <Link to="/groups" className="hub-btn">{t('alazab.service.groups')}</Link>
+        <Link to="/connections/chatgpt" className="hub-btn">{t('alazab.service.connections')}</Link>
       </div>
 
       {(error || actionError || mappingError) && <div role="alert" className="hub-card hub-card-pad text-red-600">{mappingError || actionError || error}</div>}
 
-      {isLoading && <p className="hub-sub">Loading MCP connections...</p>}
+      {isLoading && <p className="hub-sub">{t('alazab.service.loading')}</p>}
       {!isLoading && matchingServers.length === 0 && (
         <div className="hub-card hub-card-pad space-y-3">
-          <div className="flex items-center gap-2 font-semibold"><ServerIcon size={18} /> No registered MCP server matched this service</div>
-          <p className="hub-sub">A directory at /mnt/mcp/{service.id} is not necessarily an active MCP connection. Add a server above to manage it here. Use the selector above to attach an already registered server, or register a new one.</p>
+          <div className="flex items-center gap-2 font-semibold"><ServerIcon size={18} /> {t('alazab.service.empty')}</div>
+          <p className="hub-sub">{t('alazab.service.emptyHint')}</p>
         </div>
       )}
 
       {matchingServers.map((server) => (
         <div key={server.name} className="space-y-1">
-          {managedNames.includes(server.name) && <button type="button" className="hub-btn sm" disabled={mappingBusy} onClick={() => { void unassignServer(server.name); }}>Detach from this page</button>}
+          {managedNames.includes(server.name) && <button type="button" className="hub-btn sm" disabled={mappingBusy} onClick={() => { void unassignServer(server.name); }}>{t('alazab.service.detach')}</button>}
           <ServerCard
             server={server}
             onEdit={() => { void editServer(server); }}
@@ -171,7 +173,7 @@ const AlazabServicePage: React.FC = () => {
             onReinstall={handleServerReinstall}
             onOAuthDisconnect={handleServerOAuthDisconnect}
           />
-          {selectedName === server.name && <p className="hub-sub">Loading configuration...</p>}
+          {selectedName === server.name && <p className="hub-sub">{t('alazab.service.loadingConfig')}</p>}
         </div>
       ))}
 
@@ -186,4 +188,4 @@ const AlazabServicePage: React.FC = () => {
   );
 };
 
-export default AlazabServicePage;
+export default ServicePage;

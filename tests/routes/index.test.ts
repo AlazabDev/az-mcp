@@ -253,6 +253,15 @@ jest.mock('../../src/controllers/smartRoutingController.js', () => ({
   reindexSmartRouting: routeHandler,
 }));
 
+jest.mock('../../src/alazab/work/controller.js', () => ({
+  postWorkItem: routeHandler,
+  postWorkReply: routeHandler,
+  putWorkAccess: routeHandler,
+  readWork: routeHandler,
+  readWorkAccess: routeHandler,
+  removeWorkItem: routeHandler,
+}));
+
 jest.mock('../../src/controllers/auditController.js', () => ({
   checkAuditAvailable: auditRouteHandler,
   getAuditEvents: auditRouteHandler,
