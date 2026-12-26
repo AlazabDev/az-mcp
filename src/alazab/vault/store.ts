@@ -94,7 +94,9 @@ export const saveSecret = (input: Record<string, unknown>): Promise<PublicVaultE
       access: input.access === 'write' ? 'write' : 'read',
       allowInServers: input.allowInServers === true,
     };
-    if (scope.allowedHosts.length === 0) throw new VaultError('Add at least one allowed host');
+    if (scope.allowedHosts.length === 0 && !scope.allowInServers) {
+      throw new VaultError('Add an allowed host, or allow hub servers to use the secret');
+    }
     const existing = file.entries.find((item) => item.name === scope.name);
     if (!existing && file.entries.length >= MAX_ENTRIES) throw new VaultError('The vault is full');
     const hasNewValue = typeof input.value === 'string' && input.value.trim() !== '';

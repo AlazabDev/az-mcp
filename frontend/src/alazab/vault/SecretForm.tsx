@@ -66,7 +66,9 @@ const SecretForm: React.FC<SecretFormProps> = ({ entry, onClose, onSaved }) => {
             readOnly={Boolean(entry)}
             placeholder="GITHUB_TOKEN"
             value={name}
-            onChange={(event) => setName(event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, '_'))}
+            onChange={(event) =>
+              setName(event.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, '_'))
+            }
           />
         </label>
         <label className={field}>
@@ -109,7 +111,7 @@ const SecretForm: React.FC<SecretFormProps> = ({ entry, onClose, onSaved }) => {
           <textarea
             className="hub-input h-20 w-full py-2 font-mono"
             dir="ltr"
-            required
+            required={!allowInServers}
             placeholder="api.github.com"
             value={hosts}
             onChange={(event) => setHosts(event.target.value)}

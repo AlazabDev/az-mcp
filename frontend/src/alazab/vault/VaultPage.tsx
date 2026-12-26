@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { KeyRound, Pencil, Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { apiDelete, apiGet } from '@/utils/fetchInterceptor';
+import ImportPanel from './ImportPanel';
 import SecretForm from './SecretForm';
 import type { VaultData, VaultEntry } from './types';
 
@@ -10,6 +11,7 @@ const VaultPage: React.FC = () => {
   const [data, setData] = useState<VaultData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<VaultEntry | 'new' | null>(null);
+  const [importing, setImporting] = useState(false);
 
   const load = useCallback(async () => {
     const result = await apiGet('/alazab-vault');
@@ -71,9 +73,12 @@ const VaultPage: React.FC = () => {
           </h1>
           <p className="hub-sub mt-1">{t('alazab.vault.intro')}</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button type="button" className="hub-btn" onClick={() => void load()}>
             <RefreshCw size={14} /> {t('alazab.vault.refresh')}
+          </button>
+          <button type="button" className="hub-btn" onClick={() => setImporting(true)}>
+            <Upload size={14} /> {t('alazab.vault.import')}
           </button>
           <button type="button" className="hub-btn primary" onClick={() => setEditing('new')}>
             <Plus size={14} /> {t('alazab.vault.add')}
@@ -85,6 +90,14 @@ const VaultPage: React.FC = () => {
         <p role="alert" className="text-sm text-red-600">
           {error}
         </p>
+      )}
+
+      {importing && data && (
+        <ImportPanel
+          existingNames={ready.map((entry) => entry.name)}
+          onClose={() => setImporting(false)}
+          onChanged={() => void load()}
+        />
       )}
 
       {editing && (
@@ -142,7 +155,9 @@ const VaultPage: React.FC = () => {
                         <div className="hub-sub">{entry.description}</div>
                       </td>
                       <td className={cell} dir="ltr">
-                        {entry.allowedHosts.join(', ')}
+                        {entry.allowedHosts.join(', ') || (
+                          <span dir="auto">{t('alazab.vault.localOnly')}</span>
+                        )}
                       </td>
                       <td className={cell}>{t(`alazab.vault.${entry.access}`)}</td>
                       <td className={cell}>
