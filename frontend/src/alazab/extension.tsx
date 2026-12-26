@@ -1,6 +1,9 @@
 import { lazy } from 'react';
-import { Bot, MessagesSquare, Settings2 } from 'lucide-react';
+import { Bot, KeyRound, MessagesSquare, Settings2 } from 'lucide-react';
 import { registerFrontendExtension } from '../extensions/registry';
+import { vaultAr, vaultEn } from './vault/locales';
+
+const isAdmin = (user: { isAdmin?: boolean } | null | undefined): boolean => Boolean(user?.isAdmin);
 
 // ALAZAB pages plug into MCPHub through its official extension registry, so
 // the core router and sidebar stay untouched and upstream upgrades merge cleanly.
@@ -10,6 +13,11 @@ registerFrontendExtension({
     { path: '/chat', component: lazy(() => import('../pages/AlazabChatPage')) },
     { path: '/chat/settings', component: lazy(() => import('../pages/AlazabChatSettingsPage')) },
     { path: '/connections/chatgpt', component: lazy(() => import('../pages/AIConnectionsPage')) },
+    {
+      path: '/vault',
+      component: lazy(() => import('./vault/VaultPage')),
+      canAccess: isAdmin,
+    },
     { path: '/integrations/:serviceId', component: lazy(() => import('../pages/AlazabServicePage')) },
   ],
   navItems: [
@@ -38,6 +46,15 @@ registerFrontendExtension({
       order: 3,
       icon: Bot,
     },
+    {
+      id: 'alazab-vault',
+      path: '/vault',
+      labelKey: 'alazab.vault.title',
+      section: 'workspace',
+      order: 4,
+      icon: KeyRound,
+      canAccess: isAdmin,
+    },
   ],
   locales: {
     en: {
@@ -50,6 +67,7 @@ registerFrontendExtension({
         },
         filterServices: 'Find service...',
         noServices: 'No matching services',
+        vault: vaultEn,
       },
     },
     ar: {
@@ -62,6 +80,7 @@ registerFrontendExtension({
         },
         filterServices: 'ابحث عن خدمة...',
         noServices: 'لا توجد خدمات مطابقة',
+        vault: vaultAr,
       },
     },
   },

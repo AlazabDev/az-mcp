@@ -1,4 +1,5 @@
 import { expandEnvVars, replaceEnvVars } from '../config/index.js';
+import { getReferencedVaultValues } from '../alazab/vault/serverEnvironment.js';
 import { getUserDao } from '../dao/index.js';
 import { hasCredentialTemplate } from '../utils/credentialTemplate.js';
 import { validateAuthorizationParams } from '../utils/oauthAuthorizationParams.js';
@@ -13,7 +14,8 @@ export const getServerEnvironment = async (
 ): Promise<Record<string, string>> => {
   const trusted =
     !config.owner || (await getUserDao().findByUsername(config.owner))?.isAdmin === true;
-  const source = trusted ? process.env : {};
+  // Vault secrets are added only when this configuration references them.
+  const source = trusted ? { ...process.env, ...(await getReferencedVaultValues(config)) } : {};
   return {
     ...(source as Record<string, string>),
     ...(hasCredentialTemplate(config) ? config.env : replaceEnvVars(config.env || {}, source)),
