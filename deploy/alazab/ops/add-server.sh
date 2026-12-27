@@ -4,6 +4,7 @@
 #   bash deploy/alazab/ops/add-server.sh <id> <ssh target> [--allow "nginx pm2:api docker:erp"] [--no-from]
 #   bash deploy/alazab/ops/add-server.sh oci1 ubuntu@1.2.3.4
 #
+# Use the word local as the target for the hub's own server:  add-server.sh gcp local
 # <ssh target> is an existing administrator login (alias or user@host) that can use sudo.
 # It is used once, for the installation. Your aliases, keys and ~/.ssh are never changed.
 #
@@ -16,7 +17,7 @@ umask 077
 die() { printf '\nSTOP: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
-[ $# -ge 2 ] || { sed -n '2,16p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,17p' "$0"; exit 2; }
 ID="$1"; TARGET="$2"; shift 2
 ALLOW=""; SET_ALLOW=0; USE_FROM=1
 while [ $# -gt 0 ]; do
@@ -41,14 +42,22 @@ mkdir -p "$DATA/servers"; chmod 700 "$DATA" "$DATA/servers"
 KEY="$DATA/id_ed25519"
 [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C alazab-ops-hub -f "$KEY"
 
+if [ "$TARGET" = local ]; then
+  HOST=127.0.0.1; PORT=""
+  [ "$(id -u)" -eq 0 ] || sudo -v || die "this user needs sudo for the installation"
+  # The hub reaches itself over the loopback address, so the key is tied to that address.
+  install_on() { SSH_CONNECTION="127.0.0.1 0 127.0.0.1 0" bash -s; }
+else
 RESOLVED="$(ssh -G "$TARGET")"
 field() { awk -v k="$1" '$1==k{print $2; exit}' <<<"$RESOLVED"; }
 HOST="$(field hostname)"; PORT="$(field port)"
 if grep -qiE '^proxy(jump|command) ' <<<"$RESOLVED" && ! grep -qiE '^proxy(jump|command) none' <<<"$RESOLVED"; then
   die "$TARGET goes through another server (ProxyJump/ProxyCommand). The hub needs a direct address"
 fi
+install_on() { ssh -T "$TARGET" bash -s; }
+fi
 
-say "Installing on $TARGET ($HOST:$PORT)"
+say "Installing on $TARGET ($HOST${PORT:+:$PORT})"
 read -r -d '' REMOTE <<'REMOTE_SCRIPT' || true
 set -eu
 umask 022
@@ -93,6 +102,7 @@ $S install -o root -g root -m 644 "$T/keys" /home/alazabops/.ssh/authorized_keys
 $S chown root:root /home/alazabops; $S chmod 755 /home/alazabops
 command -v restorecon >/dev/null 2>&1 && $S restorecon -R /home/alazabops/.ssh || true
 echo "MACHINE=$(cat /etc/machine-id)"
+echo "SSHPORT=$($S sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
 for f in /etc/ssh/ssh_host_*_key.pub; do echo "HOSTKEY=$(cut -d' ' -f1,2 "$f")"; done
 REMOTE_SCRIPT
 
@@ -102,9 +112,10 @@ OUT="$({
   echo "PUBKEY=$(quote "$(cut -d' ' -f1,2 "$KEY.pub")")"
   echo "ALLOW=$(quote "$ALLOW")"; echo "SET_ALLOW=$SET_ALLOW"; echo "USE_FROM=$USE_FROM"
   printf '%s\n' "$REMOTE"
-} | ssh -T "$TARGET" bash -s)" || die "installation on $TARGET failed; the message is above"
+} | install_on)" || die "installation on $TARGET failed; the message is above"
 MACHINE="$(sed -n 's/^MACHINE=//p' <<<"$OUT")"
 [[ "$MACHINE" =~ ^[0-9a-f]{32}$ ]] || die "the server did not report a machine id"
+if [ -z "$PORT" ]; then PORT="$(sed -n 's/^SSHPORT=//p' <<<"$OUT")"; PORT="${PORT:-22}"; fi
 for other in "$DATA"/servers/*.json; do
   [ -f "$other" ] && [ "$(basename "$other" .json)" != "$ID" ] && grep -q "\"$MACHINE\"" "$other" \
     && die "$(basename "$other" .json) is already this same machine"
