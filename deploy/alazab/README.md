@@ -114,6 +114,12 @@ bash deploy/alazab/ops/add-server.sh oci1 USER@HOST --allow "nginx pm2:api docke
 | التغيير بموافقتي | كل تغيير ينتظر موافقتك في الصفحة لمدة ساعة |
 | التغيير ينفذ مباشرة | بدون انتظار، وفي حدود قائمة `--allow` فقط |
 
+لو الدخول للخادم متاح من جهازك فقط، نفّذ هذا السطر من جهازك (بأسماء الدخول عندك):
+
+```bash
+ssh gcp-r "bash /mnt/mcp/az-mcp/deploy/alazab/ops/add-server.sh oci1 export" | ssh -T oci-r "tr -d '\r' | bash -s" | ssh gcp-r "bash /mnt/mcp/az-mcp/deploy/alazab/ops/add-server.sh oci1 import"
+```
+
 لو الخادم هو نفسه سيرفر الـ Hub، اكتب `local` مكان الدخول: `add-server.sh gcp local`.
 
 **مهام جاهزة** (نشر، نسخ احتياطي): ضع سكربتاً على الخادم نفسه، ثم يُطلب باسمه فقط وبلا أي مدخلات:

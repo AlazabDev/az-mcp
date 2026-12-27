@@ -6,7 +6,7 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 FILE="${MCPHUB_DATA_DIR:-$ROOT/data}/alazab-ops/servers/$1.json"
 [ -f "$FILE" ] || { echo "STOP: $1 is not connected" >&2; exit 1; }
-MACHINE="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).machineId' "$FILE")"
+MACHINE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["machineId"])' "$FILE")"
 if [ "$2" = local ]; then [ "$(id -u)" -eq 0 ] || sudo -v; run=(bash -s -- "$MACHINE"); else run=(ssh -T "$2" bash -s -- "$MACHINE"); fi
 "${run[@]}" <<'REMOTE'
 set -eu
