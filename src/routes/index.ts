@@ -238,6 +238,14 @@ import {
 import { auth } from '../middlewares/auth.js';
 import { getLocalMcpDirectories } from '../controllers/localMcpDirectoryController.js';
 import { getChatProviders, multiAgentChat } from '../controllers/alazabChatController.js';
+import {
+  checkOpsServer,
+  decideOpsRequest,
+  putOpsAccess,
+  putOpsLevel,
+  readOps,
+  requireSignedInPerson,
+} from '../alazab/ops/controller.js';
 import { requireAuthenticatedHub } from '../alazab/http.js';
 import { putSecret, readVault, removeSecret } from '../alazab/vault/controller.js';
 import {
@@ -480,6 +488,13 @@ export const initRoutes = async (app: express.Application): Promise<void> => {
   authenticatedRouter.post('/alazab-work/items', ...adminOnly, postWorkItem);
   authenticatedRouter.post('/alazab-work/items/:id/replies', ...adminOnly, postWorkReply);
   authenticatedRouter.delete('/alazab-work/items/:id', ...adminOnly, removeWorkItem);
+  // ALAZAB operations: access levels, approvals and the operations log. Approving is possible only here.
+  authenticatedRouter.get('/alazab-ops', ...adminOnly, readOps);
+  const adminPerson = [...adminOnly, requireSignedInPerson];
+  authenticatedRouter.put('/alazab-ops/access', ...adminPerson, putOpsAccess);
+  authenticatedRouter.put('/alazab-ops/servers/:id/level', ...adminPerson, putOpsLevel);
+  authenticatedRouter.post('/alazab-ops/servers/:id/check', ...adminOnly, checkOpsServer);
+  authenticatedRouter.post('/alazab-ops/requests/:id/decision', ...adminPerson, decideOpsRequest);
   authenticatedRouter.get(
     '/users/:username/credentials',
     requireManagementPermission('credential.manage'),

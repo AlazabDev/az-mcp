@@ -1,0 +1,398 @@
+#!/usr/bin/python3 -I
+"""AlazabCore agent: the only program the operations hub can run on this server.
+
+The hub's SSH key is bound to this file by a forced command. It reads one JSON request from
+stdin, runs one operation from the fixed list below and prints one JSON answer. There is no
+shell and no free-form command. What may be changed on this server is decided here, by the
+root-owned file /etc/alazab-ops/config.json, not by the hub.
+
+Works on Python 3.6 or newer, standard library only.
+"""
+import fcntl
+import glob
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import syslog
+import time
+
+VERSION = 1
+CONFIG_DIR = os.path.realpath("/etc/alazab-ops")
+CONFIG = os.path.join(CONFIG_DIR, "config.json")
+TASKS = os.path.join(CONFIG_DIR, "tasks")
+LOCK = "/run/alazab-ops.lock"
+MAX_REQUEST = 16 * 1024
+MAX_OUTPUT = 200 * 1024
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$")
+ACTIONS = ("start", "stop", "restart", "reload")
+# Losing one of these can lock everybody out of the server, so config.json cannot allow them.
+PROTECTED = re.compile(
+    r"^(sshd?|systemd-.*|dbus.*|NetworkManager|networking|network|netplan.*|cloud-.*|oracle-cloud-agent.*|"
+    r"google-guest-agent.*|iptables|nftables|netfilter-persistent|firewalld|ufw|getty.*|user@.*|polkit|init)"
+    r"(\.(service|socket))?$"
+)
+
+
+class Refused(Exception):
+    """A request that is not allowed or not possible. The message goes back to the hub."""
+
+
+def run(argv, timeout=30, user=None, env=None, check=True):
+    base = {"PATH": PATH, "LANG": "C.UTF-8", "HOME": "/root"}
+    base.update(env or {})
+    if user:
+        argv = ["runuser", "-u", user, "--"] + argv
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, env=base, cwd="/")
+    except FileNotFoundError:
+        raise Refused("%s is not installed on this server" % argv[0])
+    except subprocess.TimeoutExpired:
+        raise Refused("%s did not finish within %d seconds; its state is unknown" % (argv[0], timeout))
+    out = done.stdout.decode("utf-8", "replace")
+    err = done.stderr.decode("utf-8", "replace")
+    if check and done.returncode != 0:
+        raise Refused((err or out).strip()[-1500:] or "%s failed with code %d" % (argv[0], done.returncode))
+    return out if check else (done.returncode, out, err)
+
+
+def machine_id():
+    with open("/etc/machine-id") as handle:
+        return handle.read().strip()
+
+
+def load_config():
+    info = os.stat(CONFIG)
+    if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise Refused("config.json must belong to root and not be writable by others")
+    with open(CONFIG) as handle:
+        config = json.load(handle)
+    allow = config.get("allow", [])
+    if not isinstance(allow, list) or not all(isinstance(item, str) for item in allow):
+        raise Refused("config.json: allow must be a list of names")
+    return {"allow": allow}
+
+
+# --- services: "nginx", "pm2:api" or "docker:erp" ---------------------------------------------
+
+def parse_service(value):
+    if not isinstance(value, str):
+        raise Refused("service is required")
+    kind, name = value.split(":", 1) if ":" in value else ("systemd", value)
+    if kind not in ("systemd", "pm2", "docker") or not NAME.match(name):
+        raise Refused("Invalid service name")
+    return kind, re.sub(r"\.service$", "", name) if kind == "systemd" else name
+
+
+def service_key(kind, name):
+    return name if kind == "systemd" else "%s:%s" % (kind, name)
+
+
+def pm2_daemons():
+    """Every running PM2, found through its own process: (user, home, node folder, pm2 path).
+
+    Its pm2 program is only ever run as the user who owns that process, never as root.
+    """
+    found = {}
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        pid = path.split("/")[2]
+        try:
+            with open(path, "rb") as handle:
+                title = handle.read().replace(b"\0", b" ").decode("utf-8", "replace")
+            match = re.match(r"^PM2 v\S+: God Daemon \((/[^)]+)\)", title)
+            if not match:
+                continue
+            user = pwd.getpwuid(os.stat("/proc/" + pid).st_uid).pw_name
+            node_dir = os.path.dirname(os.readlink("/proc/%s/exe" % pid))
+            with open("/proc/%s/environ" % pid, "rb") as handle:
+                env = dict(item.split(b"=", 1) for item in handle.read().split(b"\0") if b"=" in item)
+            paths = [p for p in env.get(b"PATH", b"").decode("utf-8", "replace").split(":") if p.startswith("/")]
+        except (OSError, KeyError):
+            continue
+        folders = [node_dir] + paths + ["/usr/local/bin", "/usr/bin"]
+        pm2 = next((os.path.join(f, "pm2") for f in folders if os.path.exists(os.path.join(f, "pm2"))), None)
+        if pm2:
+            found[match.group(1)] = (user, match.group(1), node_dir, pm2)
+    return list(found.values())
+
+
+def pm2(daemon, args, timeout=60):
+    user, home, node_dir, binary = daemon
+    return run([binary] + args, timeout=timeout, user=user,
+               env={"PATH": node_dir + ":" + PATH, "PM2_HOME": home, "HOME": pwd.getpwnam(user).pw_dir})
+
+
+def pm2_apps():
+    apps = []
+    for daemon in pm2_daemons():
+        text = pm2(daemon, ["jlist"])
+        try:
+            rows = json.loads(text[text.index("["):])
+        except ValueError:
+            continue
+        for row in rows:
+            # jlist also returns the app's environment, secrets included. Only these fields leave here.
+            env = row.get("pm2_env", {})
+            apps.append({"daemon": daemon, "name": row.get("name", ""), "state": env.get("status"),
+                         "restarts": env.get("restart_time"), "since": env.get("pm_uptime"),
+                         "memoryMb": round(row.get("monit", {}).get("memory", 0) / 1048576),
+                         "logs": [env.get("pm_out_log_path"), env.get("pm_err_log_path")]})
+    return apps
+
+
+def find_pm2(name):
+    matches = [app for app in pm2_apps() if app["name"] == name]
+    if not matches:
+        raise Refused("No PM2 app named %s" % name)
+    if len({app["daemon"][1] for app in matches}) > 1:
+        raise Refused("More than one user runs a PM2 app named %s" % name)
+    return matches
+
+
+def describe(kind, name):
+    if kind == "systemd":
+        text = run(["systemctl", "show", name + ".service", "-p",
+                    "LoadState,ActiveState,SubState,UnitFileState,ActiveEnterTimestamp,NRestarts"])
+        info = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+        if info.get("LoadState") != "loaded":
+            raise Refused("No service named %s" % name)
+        return {"service": name, "state": info.get("ActiveState"), "detail": info.get("SubState"),
+                "onBoot": info.get("UnitFileState"), "since": info.get("ActiveEnterTimestamp") or None}
+    if kind == "pm2":
+        apps = find_pm2(name)
+        states = sorted({app["state"] or "unknown" for app in apps})
+        return {"service": "pm2:" + name, "state": "/".join(states), "restarts": max(a["restarts"] or 0 for a in apps),
+                "instances": len(apps), "memoryMb": sum(app["memoryMb"] for app in apps)}
+    for row in docker_containers():
+        if row["service"] == "docker:" + name:
+            return row
+    raise Refused("No container named %s" % name)
+
+
+def docker_containers():
+    text = run(["docker", "ps", "-a", "--no-trunc", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"])
+    rows = [line.split("\t") for line in text.splitlines() if line.count("\t") == 3]
+    return [{"service": "docker:" + n, "state": s, "detail": d, "image": i} for n, s, d, i in rows]
+
+
+# --- operations -------------------------------------------------------------------------------
+
+def op_health(_args, config):
+    mem = {}
+    with open("/proc/meminfo") as handle:
+        for line in handle:
+            key, value = line.split(":", 1)
+            mem[key] = int(value.split()[0]) // 1024
+    disks = []
+    for line in run(["df", "-PkT", "-x", "tmpfs", "-x", "devtmpfs", "-x", "overlay", "-x", "squashfs", "-x", "efivarfs"],
+                    check=False)[1].splitlines()[1:]:
+        part = line.split(None, 6)
+        if len(part) == 7:
+            disks.append({"mount": part[6], "sizeGb": round(int(part[2]) / 1048576, 1),
+                          "freeGb": round(int(part[4]) / 1048576, 1), "usedPercent": int(part[5].rstrip("%") or 0)})
+    with open("/proc/uptime") as handle:
+        uptime = float(handle.read().split()[0])
+    release = {}
+    if os.path.exists("/etc/os-release"):
+        with open("/etc/os-release") as handle:
+            release = dict(line.rstrip().split("=", 1) for line in handle if "=" in line)
+    failed = []
+    if shutil.which("systemctl", path=PATH):
+        text = run(["systemctl", "list-units", "--state=failed", "--plain", "--no-legend", "--no-pager"], check=False)[1]
+        failed = [line.split()[0] for line in text.splitlines() if line.strip()]
+    return {"hostname": os.uname().nodename, "os": release.get("PRETTY_NAME", "").strip('"'),
+            "uptimeDays": round(uptime / 86400, 1), "cpus": os.cpu_count(), "load": [round(x, 2) for x in os.getloadavg()],
+            "memory": {"totalMb": mem.get("MemTotal"), "availableMb": mem.get("MemAvailable"),
+                       "swapTotalMb": mem.get("SwapTotal"), "swapFreeMb": mem.get("SwapFree")},
+            "disks": disks, "failedServices": failed, "rebootRequired": os.path.exists("/var/run/reboot-required"),
+            "allowedToChange": config["allow"], "tasks": list(tasks())}
+
+
+def op_services(_args, config):
+    rows, notes = [], []
+    if shutil.which("systemctl", path=PATH):
+        text = run(["systemctl", "list-units", "--type=service", "--state=running,failed,activating", "--plain",
+                    "--no-legend", "--no-pager"], check=False)[1]
+        for line in text.splitlines():
+            part = line.split(None, 4)
+            if len(part) >= 4:
+                rows.append({"service": re.sub(r"\.service$", "", part[0]), "state": part[2], "detail": part[3],
+                             "about": part[4] if len(part) > 4 else ""})
+    try:
+        names = sorted({app["name"] for app in pm2_apps() if NAME.match(app["name"])})
+        rows += [describe("pm2", name) for name in names]
+    except Refused as error:
+        notes.append("pm2: %s" % error)
+    if shutil.which("docker", path=PATH):
+        try:
+            rows += docker_containers()
+        except Refused as error:
+            notes.append("docker: %s" % error)
+    # An allowed service that is stopped does not show up above, and it is the one to look at.
+    shown = {row["service"] for row in rows}
+    for key in config["allow"]:
+        if key not in shown and not key.startswith("task:"):
+            try:
+                rows.append(describe(*parse_service(key)))
+            except Refused as error:
+                notes.append("%s: %s" % (key, error))
+    for row in rows:
+        row["canChange"] = row["service"] in config["allow"]
+    return {"services": rows, "notes": notes}
+
+
+def op_logs(args, _config):
+    kind, name = parse_service(args.get("service"))
+    lines = args.get("lines", 100)
+    if not isinstance(lines, int) or isinstance(lines, bool) or not 1 <= lines <= 1000:
+        raise Refused("lines must be between 1 and 1000")
+    if kind == "systemd":
+        describe(kind, name)
+        text = run(["journalctl", "-u", name + ".service", "-n", str(lines), "--no-pager", "-o", "short-iso"])
+    elif kind == "docker":
+        describe(kind, name)
+        code, out, err = run(["docker", "logs", "--tail", str(lines), "--timestamps", name], check=False)
+        if code != 0:
+            raise Refused(err.strip()[-500:])
+        text = "\n".join(sorted((out + err).splitlines())[-lines:])
+    else:
+        parts = []
+        app = find_pm2(name)[0]
+        for label, path in zip(("out", "error"), app["logs"]):
+            if path and path != "/dev/null":
+                # Read as the app's own user: a path in PM2's settings must not open root's files.
+                code, out, _err = run(["tail", "-n", str(lines), "--", path], user=app["daemon"][0], check=False)
+                parts.append("--- %s\n%s" % (label, out if code == 0 else "(not readable)"))
+        text = "\n".join(parts)
+    contains = args.get("contains")
+    if contains:
+        if not isinstance(contains, str) or len(contains) > 200:
+            raise Refused("contains must be text of up to 200 characters")
+        text = "\n".join(line for line in text.splitlines() if contains.lower() in line.lower())
+    data = text.encode("utf-8")
+    cut = len(data) > MAX_OUTPUT
+    return {"service": service_key(kind, name), "truncated": cut, "text": data[-MAX_OUTPUT:].decode("utf-8", "replace")}
+
+
+def op_ports(_args, _config):
+    rows = set()
+    for line in run(["ss", "-H", "-lntu", "-p"]).splitlines():
+        part = line.split()
+        if len(part) >= 5:
+            process = re.search(r'\(\("([^"]+)"', line)
+            rows.add((part[0], part[4], process.group(1) if process else ""))
+    return {"listening": [{"protocol": a, "address": b, "process": c} for a, b, c in sorted(rows)]}
+
+
+def allowed(key, config):
+    if key not in config["allow"]:
+        raise Refused("%s is not allowed on this server. The owner can add it with add-server.sh --allow" % key)
+
+
+def op_action(args, config):
+    kind, name = parse_service(args.get("service"))
+    action = args.get("action")
+    if action not in ACTIONS:
+        raise Refused("action must be one of: " + ", ".join(ACTIONS))
+    if kind == "systemd" and PROTECTED.match(name):
+        raise Refused("%s is protected: it can only be changed by hand" % name)
+    if kind == "docker" and action == "reload":
+        raise Refused("A container cannot be reloaded; use restart")
+    allowed(service_key(kind, name), config)
+    before = describe(kind, name)
+    if kind == "systemd":
+        if name == "nginx" and action in ("reload", "restart"):
+            code, _out, err = run(["nginx", "-t"], check=False)
+            if code != 0:
+                raise Refused("nginx was not touched, because its configuration has an error:\n" + err.strip()[-1500:])
+        run(["systemctl", action, name + ".service"], timeout=150)
+    elif kind == "docker":
+        run(["docker", action, name], timeout=150)
+    else:
+        pm2(find_pm2(name)[0]["daemon"], [action, name], timeout=150)
+    time.sleep(3)
+    after = describe(kind, name)
+    healthy = after["state"] in (("active", "online", "running") if action != "stop"
+                                 else ("inactive", "failed", "stopped", "exited"))
+    return {"before": before, "after": after, "ok": healthy}
+
+
+def tasks():
+    """Scripts the owner put in /etc/alazab-ops/tasks. The hub can only name them, never change or add arguments."""
+    if not os.path.isdir(TASKS):
+        return
+    folder = os.stat(TASKS)
+    if folder.st_uid != 0 or folder.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return
+    for name in sorted(os.listdir(TASKS)):
+        info = os.lstat(os.path.join(TASKS, name))
+        if (NAME.match(name) and stat.S_ISREG(info.st_mode) and info.st_uid == 0
+                and info.st_mode & stat.S_IXUSR and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            yield name
+
+
+def op_task(args, _config):
+    name = args.get("task")
+    if name not in list(tasks()):
+        raise Refused("No such task on this server")
+    code, out, err = run([os.path.join(TASKS, name)], timeout=900, check=False)
+    text = (out + ("\n--- errors\n" + err if err.strip() else "")).strip()
+    return {"task": name, "exitCode": code, "ok": code == 0, "output": text[-20000:]}
+
+
+READ = {"health": op_health, "services": op_services, "logs": op_logs, "ports": op_ports}
+WRITE = {"action": op_action, "task": op_task}
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
+    if len(raw) > MAX_REQUEST:
+        raise Refused("The request is too large")
+    try:
+        request = json.loads(raw.decode("utf-8"))
+        op, args = request["op"], request.get("args") or {}
+        if not isinstance(args, dict):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise Refused("Invalid request")
+    if op not in READ and op not in WRITE:
+        raise Refused("Unknown operation")
+    # The hub names the machine it means. A moved IP or a cloned disk stops here, before anything runs.
+    if request.get("machineId") != machine_id():
+        raise Refused("This is not the machine the hub expects. Nothing was done")
+    config = load_config()
+    if op in READ:
+        return READ[op](args, config)
+    note = "%s %s request=%s by=%s" % (op, json.dumps(args)[:300], str(request.get("requestId"))[:40],
+                                       re.sub(r"[^\w .@()-]", "?", str(request.get("actor")))[:100])
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused("Another change is running on this server; try again when it finishes")
+        syslog.syslog(syslog.LOG_NOTICE, "start " + note)
+        try:
+            result = WRITE[op](args, config)
+        except Refused as error:
+            syslog.syslog(syslog.LOG_WARNING, "refused %s: %s" % (note, str(error)[:200]))
+            raise
+        syslog.syslog(syslog.LOG_NOTICE, "done ok=%s %s" % (result.get("ok"), note))
+        return result
+
+
+if __name__ == "__main__":
+    syslog.openlog("alazab-ops")
+    try:
+        answer = {"version": VERSION, "ok": True, "data": main()}
+    except Refused as error:
+        answer = {"version": VERSION, "ok": False, "error": str(error)}
+    except Exception as error:  # never leak a traceback, always answer
+        syslog.syslog(syslog.LOG_ERR, "unexpected %s: %s" % (type(error).__name__, error))
+        answer = {"version": VERSION, "ok": False, "error": "The agent failed (%s); see the server's syslog" % type(error).__name__}
+    sys.stdout.write(json.dumps(answer))

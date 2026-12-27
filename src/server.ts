@@ -60,6 +60,8 @@ import { exitAfterBindFailure } from './utils/bindFailureExit.js';
 import { logger } from './utils/logger.js';
 import { closeAdminMcpHandler, handleAdminMcpRequest } from './services/adminMcp/handler.js';
 import { ADMIN_MCP_PATH } from './services/adminMcp/settings.js';
+import { closeOpsMcpHandler, handleOpsMcpRequest } from './alazab/ops/mcp.js';
+import { OPS_MCP_PATH } from './alazab/ops/path.js';
 import { closeWorkMcpHandler, handleWorkMcpRequest } from './alazab/work/mcp.js';
 import { WORK_MCP_PATH } from './alazab/work/path.js';
 
@@ -180,6 +182,11 @@ export class AppServer {
           `${this.basePath}${WORK_MCP_PATH}`,
           mcpConnectionRateLimiter,
           handleWorkMcpRequest,
+        );
+        this.app[method](
+          `${this.basePath}${OPS_MCP_PATH}`,
+          mcpConnectionRateLimiter,
+          handleOpsMcpRequest,
         );
       }
 
@@ -409,6 +416,7 @@ export class AppServer {
       await closeModernMcpHandler?.();
       await closeAdminMcpHandler?.();
       await closeWorkMcpHandler?.();
+      await closeOpsMcpHandler?.();
       // Every caller of shutdown() calls process.exit() right afterwards. That
       // cancels the asynchronous half of an upstream termination, the tree-kill
       // spawn and the SIGKILL escalation, and leaves the descendants of an

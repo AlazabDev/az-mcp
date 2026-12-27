@@ -1,6 +1,7 @@
 import { lazy } from 'react';
-import { Bot, ClipboardList, KeyRound, MessagesSquare } from 'lucide-react';
+import { Bot, ClipboardList, KeyRound, MessagesSquare, Server } from 'lucide-react';
 import { registerFrontendExtension } from '../extensions/registry';
+import { opsAr, opsEn } from './ops/locales';
 import { pagesAr, pagesEn } from './pages/locales';
 import { vaultAr, vaultEn } from './vault/locales';
 
@@ -14,6 +15,11 @@ registerFrontendExtension({
     {
       path: '/work',
       component: lazy(() => import('./work/WorkPage')),
+      canAccess: isAdmin,
+    },
+    {
+      path: '/ops',
+      component: lazy(() => import('./ops/OpsPage')),
       canAccess: isAdmin,
     },
     { path: '/chat', component: lazy(() => import('./pages/ChatPage')) },
@@ -34,6 +40,15 @@ registerFrontendExtension({
       section: 'workspace',
       after: 'dashboard',
       icon: ClipboardList,
+      canAccess: isAdmin,
+    },
+    {
+      id: 'alazab-ops',
+      path: '/ops',
+      labelKey: 'alazab.ops.title',
+      section: 'workspace',
+      after: 'dashboard',
+      icon: Server,
       canAccess: isAdmin,
     },
     {
@@ -73,6 +88,7 @@ registerFrontendExtension({
         filterServices: 'Find service...',
         noServices: 'No matching services',
         vault: vaultEn,
+        ops: opsEn,
         ...pagesEn,
       },
     },
@@ -86,6 +102,7 @@ registerFrontendExtension({
         filterServices: 'ابحث عن خدمة...',
         noServices: 'لا توجد خدمات مطابقة',
         vault: vaultAr,
+        ops: opsAr,
         ...pagesAr,
       },
     },

@@ -8,7 +8,7 @@ import { useGroupData } from '@/hooks/useGroupData';
 import { apiGet, apiPut } from '@/utils/fetchInterceptor';
 import { getBasePath } from '@/utils/runtime';
 
-const Address: React.FC<{ url: string }> = ({ url }) => {
+export const Address: React.FC<{ url: string }> = ({ url }) => {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
