@@ -20,7 +20,9 @@ export const getReferencedVaultValues = async (
   const text = JSON.stringify([env, headers, clientSecret]);
   if (!text.includes(PREFIX)) return {};
   if (JSON.stringify([rest, oauthRest]).includes(PREFIX)) {
-    logger.warn('[vault] secrets may be referenced only in env, headers and the OAuth client secret');
+    logger.warn(
+      '[vault] secrets may be referenced only in env, headers and the OAuth client secret',
+    );
     return {};
   }
   const referenced = new Set(

@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { Request, Response } from 'express';
 import { opsAr, opsEn } from '../../frontend/src/alazab/ops/locales.js';
 import { readAudit } from '../../src/alazab/ops/audit.js';
-import { requireSignedInPerson } from '../../src/alazab/ops/controller.js';
+import { requireSignedInPerson } from '../../src/alazab/http.js';
 import { redactText } from '../../src/alazab/ops/redact.js';
 import {
   decideRequest,

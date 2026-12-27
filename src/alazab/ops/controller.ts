@@ -1,4 +1,4 @@
-import type { NextFunction, Request, Response } from 'express';
+import type { Request } from 'express';
 import { AlazabError } from '../errors.js';
 import { handle } from '../http.js';
 import { readAudit } from './audit.js';
@@ -14,16 +14,6 @@ import {
 
 const actorOf = (req: Request): string =>
   `${(req as Request & { user?: { username?: string } }).user?.username ?? 'admin'} (dashboard)`;
-
-/**
- * Deciding needs a person signed in on the dashboard. An API key is a credential that an AI client
- * could hold, so it can never approve a change or raise an access level.
- */
-export const requireSignedInPerson = (req: Request, res: Response, next: NextFunction): void => {
-  const via = (req as Request & { authVia?: string }).authVia;
-  if (via === 'jwt' || via === 'sso') return next();
-  res.status(403).json({ success: false, message: 'Sign in on the dashboard to do this' });
-};
 
 export const readOps = handle(async () => {
   const [accessEnabled, servers, requests, log] = await Promise.all([

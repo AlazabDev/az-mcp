@@ -32,7 +32,9 @@ export const requireAuthenticatedHub = async (
 ): Promise<void> => {
   const systemConfig = await getSystemConfigDao().get();
   if (systemConfig?.routing?.skipAuth === true) {
-    res.status(403).json({ success: false, message: 'Turn dashboard authentication on to use this page' });
+    res
+      .status(403)
+      .json({ success: false, message: 'Turn dashboard authentication on to use this page' });
     return;
   }
   if (config.readonly && req.method !== 'GET') {
@@ -40,4 +42,14 @@ export const requireAuthenticatedHub = async (
     return;
   }
   next();
+};
+
+/**
+ * Some actions need a person signed in on the dashboard. An API key is a credential that an AI
+ * client could hold, so it can never approve a change, raise an access level or copy a secret.
+ */
+export const requireSignedInPerson = (req: Request, res: Response, next: NextFunction): void => {
+  const via = (req as Request & { authVia?: string }).authVia;
+  if (via === 'jwt' || via === 'sso') return next();
+  res.status(403).json({ success: false, message: 'Sign in on the dashboard to do this' });
 };

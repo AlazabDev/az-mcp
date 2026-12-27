@@ -244,10 +244,15 @@ import {
   putOpsAccess,
   putOpsLevel,
   readOps,
-  requireSignedInPerson,
 } from '../alazab/ops/controller.js';
-import { requireAuthenticatedHub } from '../alazab/http.js';
-import { putSecret, readVault, removeSecret } from '../alazab/vault/controller.js';
+import { requireAuthenticatedHub, requireSignedInPerson } from '../alazab/http.js';
+import {
+  copySecret,
+  putSecret,
+  readVault,
+  removeSecret,
+  testStoredSecrets,
+} from '../alazab/vault/controller.js';
 import {
   postWorkItem,
   postWorkReply,
@@ -476,11 +481,24 @@ export const initRoutes = async (app: express.Application): Promise<void> => {
   authenticatedRouter.get('/local-mcp/directories', requireAdminMiddleware, getLocalMcpDirectories);
   authenticatedRouter.get('/alazab-chat/providers', getChatProviders);
   authenticatedRouter.post('/alazab-chat/respond', multiAgentChat);
-  // ALAZAB vault: administrators write secrets here; no route ever returns a value.
+  // ALAZAB vault: administrators write secrets here; a value leaves only through
+  // `copy`, for a person signed in on the dashboard. No MCP tool or API key can reach it.
   const adminOnly = [requireAdminMiddleware, requireAuthenticatedHub];
   authenticatedRouter.get('/alazab-vault', ...adminOnly, readVault);
   authenticatedRouter.put('/alazab-vault/secrets/:name', ...adminOnly, putSecret);
   authenticatedRouter.delete('/alazab-vault/secrets/:name', ...adminOnly, removeSecret);
+  authenticatedRouter.post(
+    '/alazab-vault/secrets/:name/copy',
+    ...adminOnly,
+    requireSignedInPerson,
+    copySecret,
+  );
+  authenticatedRouter.post(
+    '/alazab-vault/test',
+    ...adminOnly,
+    requireSignedInPerson,
+    testStoredSecrets,
+  );
   // ALAZAB work center: the board shared with AI clients, and their access switch.
   authenticatedRouter.get('/alazab-work', ...adminOnly, readWork);
   authenticatedRouter.get('/alazab-work/access', ...adminOnly, readWorkAccess);

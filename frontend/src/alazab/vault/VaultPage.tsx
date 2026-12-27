@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { KeyRound, Pencil, Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { KeyRound, Plus, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { apiDelete, apiGet } from '@/utils/fetchInterceptor';
 import ImportPanel from './ImportPanel';
 import SecretForm from './SecretForm';
+import SecretList from './SecretList';
 import type { VaultData, VaultEntry } from './types';
 
 const VaultPage: React.FC = () => {
@@ -41,12 +42,6 @@ const VaultPage: React.FC = () => {
     value
       ? new Date(value).toLocaleString(i18n.language, { dateStyle: 'medium', timeStyle: 'short' })
       : t('alazab.vault.never');
-  const stateOf = (entry: VaultEntry) =>
-    !entry.enabled
-      ? 'disabled'
-      : entry.expiresAt && Date.parse(entry.expiresAt) <= Date.now()
-        ? 'expired'
-        : 'ready';
 
   const pending = data?.entries.filter((entry) => entry.status === 'requested') ?? [];
   const ready = data?.entries.filter((entry) => entry.status === 'ready') ?? [];
@@ -141,51 +136,13 @@ const VaultPage: React.FC = () => {
             </section>
           )}
 
-          <section className="hub-card overflow-x-auto">
-            <h2 className="hub-card-pad font-semibold">{t('alazab.vault.secrets')}</h2>
-            {ready.length === 0 ? (
-              <p className="hub-sub px-4 pb-4">{t('alazab.vault.empty')}</p>
-            ) : (
-              <table className="w-full min-w-[640px] text-sm">
-                <tbody>
-                  {ready.map((entry) => (
-                    <tr key={entry.name} className="border-t border-[var(--hub-line)]">
-                      <td className={cell}>
-                        <code className="font-semibold">{entry.name}</code>
-                        <div className="hub-sub">{entry.description}</div>
-                      </td>
-                      <td className={cell} dir="ltr">
-                        {entry.allowedHosts.join(', ') || (
-                          <span dir="auto">{t('alazab.vault.localOnly')}</span>
-                        )}
-                      </td>
-                      <td className={cell}>{t(`alazab.vault.${entry.access}`)}</td>
-                      <td className={cell}>
-                        <span className="hub-tag">{t(`alazab.vault.${stateOf(entry)}`)}</span>
-                      </td>
-                      <td className={cell}>
-                        <div className="hub-sub">{t('alazab.vault.lastUsed')}</div>
-                        {formatTime(entry.lastUsedAt)}
-                      </td>
-                      <td className={cell}>
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="button"
-                            className="hub-btn"
-                            aria-label={`${t('alazab.vault.edit')} ${entry.name}`}
-                            onClick={() => setEditing(entry)}
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          {removeButton(entry.name)}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </section>
+          <SecretList
+            entries={ready}
+            onEdit={setEditing}
+            onRemove={remove}
+            onChanged={load}
+            formatTime={formatTime}
+          />
 
           <section className="hub-card overflow-x-auto">
             <h2 className="hub-card-pad font-semibold">{t('alazab.vault.usage')}</h2>
@@ -211,11 +168,16 @@ const VaultPage: React.FC = () => {
                       </td>
                       <td className={cell}>{use.actor}</td>
                       <td className={`${cell} break-all`} dir="ltr">
-                        {use.method} {use.host}
-                        {use.path}
+                        {use.outcome === 'copied' ? '-' : `${use.method} ${use.host}${use.path}`}
                       </td>
                       <td className={cell}>
-                        {t(use.outcome === 'sent' ? 'alazab.vault.sent' : 'alazab.vault.failed')}
+                        {t(
+                          use.outcome === 'copied'
+                            ? 'alazab.vault.outcomeCopied'
+                            : use.outcome === 'sent'
+                              ? 'alazab.vault.sent'
+                              : 'alazab.vault.failed',
+                        )}
                       </td>
                     </tr>
                   ))}

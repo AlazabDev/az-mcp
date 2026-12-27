@@ -1,3 +1,11 @@
+export type TestOutcome = 'valid' | 'limited' | 'rejected' | 'unclear' | 'unsupported';
+export interface SecretTest {
+  at: string;
+  outcome: TestOutcome;
+  service?: string;
+  detail?: string;
+}
+
 export interface VaultEntry {
   name: string;
   description: string;
@@ -11,6 +19,7 @@ export interface VaultEntry {
   expiresAt?: string;
   requestedBy?: string;
   lastUsedAt?: string;
+  lastTest?: SecretTest;
 }
 
 export interface VaultData {

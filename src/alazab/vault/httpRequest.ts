@@ -45,7 +45,13 @@ export const vaultHttpRequest = async (
   if ((input.body?.length ?? 0) > MAX_BODY_LENGTH) throw new VaultError('The body is too large');
 
   // Recorded before sending, so a request can never leave without a trace.
-  const usage = { secret: scope.name, actor, method, host: url.host, path: url.pathname.slice(0, 300) };
+  const usage = {
+    secret: scope.name,
+    actor,
+    method,
+    host: url.host,
+    path: url.pathname.slice(0, 300),
+  };
   await recordUsage({ ...usage, outcome: 'sent' });
   try {
     await assertSafeUrl(url.href);
@@ -66,7 +72,9 @@ export const vaultHttpRequest = async (
         ? { redirectNotFollowed: redactSecret(response.headers.get('location')!, value) }
         : {}),
       ...(text === undefined
-        ? { error: `The response is larger than ${MAX_RESPONSE_BYTES} bytes; ask for a smaller page` }
+        ? {
+            error: `The response is larger than ${MAX_RESPONSE_BYTES} bytes; ask for a smaller page`,
+          }
         : { body: redactSecret(text, value) }),
     };
   } catch (error) {

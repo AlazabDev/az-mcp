@@ -42,7 +42,10 @@ export const VAULT_TOOLS: readonly AlazabTool[] = [
     ),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     handler: async (args, { actor }) => {
-      const { entry, created } = await requestSecret(args as { name: string; reason: string }, actor);
+      const { entry, created } = await requestSecret(
+        args as { name: string; reason: string },
+        actor,
+      );
       return { name: entry.name, status: entry.status, created };
     },
   },

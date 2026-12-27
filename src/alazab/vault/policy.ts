@@ -51,7 +51,9 @@ export const parseHosts = (value: unknown): string[] => {
     const raw = typeof item === 'string' ? item.trim().toLowerCase() : '';
     const match = /^([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(?::(\d{1,5}))?$/.exec(raw);
     if (!match || match[1].includes('..') || (match[2] && Number(match[2]) > 65535)) {
-      throw new VaultError(`Invalid host: ${raw.slice(0, 80) || '(empty)'}. Use a form like api.github.com`);
+      throw new VaultError(
+        `Invalid host: ${raw.slice(0, 80) || '(empty)'}. Use a form like api.github.com`,
+      );
     }
     return match[2] === '443' ? match[1] : raw;
   });
@@ -77,7 +79,9 @@ export const parsePlacement = (value: unknown): SecretPlacement => {
 export const parseSecretValue = (value: unknown): string => {
   const secret = typeof value === 'string' ? value.trim() : '';
   if (secret.length < MIN_SECRET_LENGTH || secret.length > MAX_SECRET_LENGTH) {
-    throw new VaultError(`The secret must be between ${MIN_SECRET_LENGTH} and ${MAX_SECRET_LENGTH} characters`);
+    throw new VaultError(
+      `The secret must be between ${MIN_SECRET_LENGTH} and ${MAX_SECRET_LENGTH} characters`,
+    );
   }
   return secret;
 };
@@ -162,7 +166,8 @@ export const redactSecret = (text: string, value: string): string => {
   const parts = [value];
   // A Basic credential is `user:password`; services may echo the password alone.
   const colon = value.indexOf(':');
-  if (colon !== -1 && value.length - colon - 1 >= MIN_SECRET_LENGTH) parts.push(value.slice(colon + 1));
+  if (colon !== -1 && value.length - colon - 1 >= MIN_SECRET_LENGTH)
+    parts.push(value.slice(colon + 1));
   for (const part of parts) {
     const base64 = Buffer.from(part, 'utf8').toString('base64');
     for (const variant of [

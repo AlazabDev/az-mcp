@@ -19,6 +19,19 @@ const MAX_USAGE_RECORDS = 200;
 const MAX_PENDING_REQUESTS = 20;
 const MAX_ENTRIES = 200;
 
+/**
+ * `valid`: the service accepted it. `limited`: the service knows it but refused this question.
+ * `rejected`: the service does not accept it. `unclear`: no usable answer. `unsupported`: there is
+ * no safe automatic test for this kind of secret.
+ */
+export type TestOutcome = 'valid' | 'limited' | 'rejected' | 'unclear' | 'unsupported';
+export interface SecretTest {
+  at: string;
+  outcome: TestOutcome;
+  service?: string;
+  detail?: string;
+}
+
 export interface VaultEntry extends SecretScope {
   description: string;
   status: 'requested' | 'ready';
@@ -29,6 +42,7 @@ export interface VaultEntry extends SecretScope {
   createdAt: string;
   updatedAt: string;
   lastUsedAt?: string;
+  lastTest?: SecretTest;
 }
 
 export interface VaultUsage {
@@ -119,6 +133,8 @@ export const saveSecret = (input: Record<string, unknown>): Promise<PublicVaultE
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       lastUsedAt: existing?.lastUsedAt,
+      // A result belongs to the value that was tested.
+      lastTest: hasNewValue ? undefined : existing?.lastTest,
     };
     if (existing) file.entries[file.entries.indexOf(existing)] = entry;
     else file.entries.push(entry);
@@ -180,10 +196,35 @@ const decrypt = async (entry: VaultEntry): Promise<string> => {
 export const openSecret = async (name: string): Promise<{ scope: SecretScope; value: string }> => {
   const entry = find(await read(), parseSecretName(name));
   if (!isUsable(entry)) {
-    throw new VaultError(`${entry.name} is not ready: it is waiting for a value, disabled or expired`, 409);
+    throw new VaultError(
+      `${entry.name} is not ready: it is waiting for a value, disabled or expired`,
+      409,
+    );
   }
   return { scope: entry, value: await decrypt(entry) };
 };
+
+/** Open an entry even when it is disabled or expired: for the administrator's own copy and test. */
+export const openStored = async (name: string): Promise<{ entry: VaultEntry; value: string }> => {
+  const entry = find(await read(), name);
+  if (!entry.encryptedValue) throw new VaultError(`${name} has no value yet`, 409);
+  return { entry, value: await decrypt(entry) };
+};
+
+/** Recorded before the value is returned, so a copy can never happen without a trace. */
+export const revealSecret = async (name: string, actor: string): Promise<{ value: string }> => {
+  const { value } = await openStored(name);
+  await recordUsage({ secret: name, actor, method: 'COPY', host: '', path: '', outcome: 'copied' });
+  return { value };
+};
+
+/** Keep a test result, unless the value was replaced while the test was running. */
+export const saveTest = (tested: VaultEntry, result: SecretTest): Promise<SecretTest> =>
+  update((file) => {
+    const entry = find(file, tested.name);
+    if (entry.encryptedValue === tested.encryptedValue) entry.lastTest = result;
+    return result;
+  });
 
 export const listUsable = async (): Promise<
   { scope: SecretScope; open: () => Promise<string> }[]
