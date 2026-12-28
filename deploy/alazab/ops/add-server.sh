@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Connect one server to the ALAZAB Operations MCP. Run it on the hub's server, as the hub's user:
 #
-#   bash deploy/alazab/ops/add-server.sh <id> <ssh target> [--allow "nginx pm2:api docker:erp"] [--no-from]
+#   bash deploy/alazab/ops/add-server.sh <id> <ssh target> [--allow "nginx pm2:api docker:erp"] [--commands on|off] [--no-from]
 #   bash deploy/alazab/ops/add-server.sh oci1 ubuntu@1.2.3.4
 #
 # Use the word local as the target for the hub's own server:  add-server.sh gcp local
@@ -15,18 +15,21 @@
 # On the server it adds: user "alazabops" (no password), the agent, its sudo rule, /etc/alazab-ops.
 # --allow   everything the hub may start, stop, restart or reload there. Without it nothing can be
 #           changed. Re-running replaces the list; without --allow the current list stays.
+# --commands on   let the hub run a repair command there as root. Each one waits until you approve
+#           its exact text on the dashboard. Without the option the current setting stays (off at first).
 # --no-from do not tie the key to this hub's address (only if that address changes).
 set -Eeuo pipefail
 umask 077
 die() { printf '\nSTOP: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
-[ $# -ge 2 ] || { sed -n '2,21p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,23p' "$0"; exit 2; }
 ID="$1"; TARGET="$2"; shift 2
-ALLOW=""; SET_ALLOW=0; USE_FROM=1; GIVEN_HOST=""
+ALLOW=""; SET_ALLOW=0; USE_FROM=1; GIVEN_HOST=""; COMMANDS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --allow) ALLOW="${2-}"; SET_ALLOW=1; shift 2 ;;
+    --commands) COMMANDS="${2-}"; [[ "$COMMANDS" =~ ^(on|off)$ ]] || die "--commands must be on or off"; shift 2 ;;
     --no-from) USE_FROM=0; shift ;;
     --host) GIVEN_HOST="${2-}"; [[ "$GIVEN_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.:-]*$ ]] || die "invalid address in --host"; shift 2 ;;
     *) die "unknown option: $1" ;;
@@ -45,7 +48,8 @@ DATA="${MCPHUB_DATA_DIR:-$ROOT/data}/alazab-ops"
 [ "$(id -u)" -ne 0 ] || [ "$(stat -c %u "$ROOT")" -eq 0 ] || die "run this as the hub's user, not with sudo"
 mkdir -p "$DATA/servers"; chmod 700 "$DATA" "$DATA/servers"
 KEY="$DATA/id_ed25519"
-[ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C alazab-ops-hub -f "$KEY"
+# In the one-line form export and import start together; only export makes the key.
+[ "$TARGET" = import ] || [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C alazab-ops-hub -f "$KEY"
 
 # The address this machine goes out with. It is only a proposal: the test login below must succeed on it.
 PUBLIC_IP='import urllib.request as u; print(u.build_opener(u.ProxyHandler({})).open("https://checkip.amazonaws.com", timeout=10).read().decode().strip())'
@@ -90,10 +94,14 @@ fi
 $S usermod -p '*' alazabops
 $S install -o root -g root -m 755 "$T/agent" /usr/local/sbin/alazab-ops-agent
 $S install -d -o root -g root -m 755 /etc/alazab-ops /etc/alazab-ops/tasks
-if [ "$SET_ALLOW" = 1 ] || [ ! -f /etc/alazab-ops/config.json ]; then
-  /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"allow": sys.argv[1].split()}, indent=2))' "$ALLOW" > "$T/config"
-  $S install -o root -g root -m 644 "$T/config" /etc/alazab-ops/config.json
-fi
+/usr/bin/python3 -I -c '
+import json, os, sys
+path, allow, set_allow, commands = sys.argv[1:]
+config = json.load(open(path)) if os.path.exists(path) else {"allow": allow.split()}
+if set_allow == "1": config["allow"] = allow.split()
+if commands: config["commands"] = commands == "on"
+print(json.dumps(config, indent=2))' /etc/alazab-ops/config.json "$ALLOW" "$SET_ALLOW" "$COMMANDS" > "$T/config"
+$S install -o root -g root -m 644 "$T/config" /etc/alazab-ops/config.json
 cat > "$T/sudoers" <<'SUDO'
 Defaults:alazabops !requiretty
 alazabops ALL=(root) NOPASSWD: /usr/local/sbin/alazab-ops-agent ""
@@ -122,7 +130,7 @@ quote() { printf '%q' "$1"; }
 installer() {
   echo "AGENT=$(base64 -w0 "$HERE/alazab-ops-agent")"
   echo "PUBKEY=$(quote "$(cut -d' ' -f1,2 "$KEY.pub")")"
-  echo "ALLOW=$(quote "$ALLOW")"; echo "SET_ALLOW=$SET_ALLOW"; echo "USE_FROM=$USE_FROM"
+  echo "ALLOW=$(quote "$ALLOW")"; echo "SET_ALLOW=$SET_ALLOW"; echo "COMMANDS=$COMMANDS"; echo "USE_FROM=$USE_FROM"
   echo "HUB_IP=$(quote "$HUB_IP")"; echo "REPORT_IP=$REPORT_IP"; echo "PUBLIC_IP=$(quote "$PUBLIC_IP")"
   printf '%s\n' "$REMOTE"
 }
@@ -172,5 +180,6 @@ a = json.loads(sys.argv[1])
 if not a["ok"]: sys.exit(a["error"])
 d = a["data"]
 print("Connected: %s, %s" % (d["hostname"], d["os"]))
-print("May change: %s" % (", ".join(d["allowedToChange"]) or "nothing (read only)"))' "$ANSWER" || die "the agent refused the test"
+print("May change: %s" % (", ".join(d["allowedToChange"]) or "no service"))
+print("Repair commands: %s" % ("on, each one waits for your approval" if d.get("commands") else "off"))' "$ANSWER" || die "the agent refused the test"
 echo "Next: open the Operations page on the hub and choose the access level of $ID."

@@ -81,7 +81,11 @@ const ServerCard: React.FC<{
           </li>
           {health.disks.map((disk) => (
             <li key={disk.mount} className={disk.usedPercent >= 85 ? 'text-red-600' : undefined}>
-              {t('alazab.ops.disk', { mount: `\u2066${disk.mount}\u2069`, used: disk.usedPercent, free: disk.freeGb })}
+              {t('alazab.ops.disk', {
+                mount: `\u2066${disk.mount}\u2069`,
+                used: disk.usedPercent,
+                free: disk.freeGb,
+              })}
             </li>
           ))}
           {warnings.map((warning) => (
@@ -94,6 +98,7 @@ const ServerCard: React.FC<{
               ? t('alazab.ops.mayChange', { names: health.allowedToChange.join(', ') })
               : t('alazab.ops.mayChangeNothing')}
           </li>
+          <li>{t(health.commands ? 'alazab.ops.commandsOn' : 'alazab.ops.commandsOff')}</li>
         </ul>
       )}
     </article>

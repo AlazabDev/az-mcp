@@ -152,6 +152,30 @@ describe('changes', () => {
   });
 });
 
+describe('repair commands', () => {
+  const repair = (command: string) => ({ server: 'oci1', op: 'command' as const, args: { command }, reason: 'test' });
+
+  it('always waits for approval, even where changes run at once, and runs the approved text', async () => {
+    await expect(requestChange(repair('id'), 'ai')).rejects.toThrow(/read-only/);
+    await setLevel('oci1', 'operate', 'admin');
+    const command = 'chown app /opt/x && systemctl restart x\necho "تم"';
+    const { request } = await requestChange(repair(command), 'ai');
+    expect(request.status).toBe('pending');
+    expect(calls()).toBe(0);
+    await decideRequest(request.id, true, 'azab');
+    expect((await settled(request.id)).status).toBe('done');
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'request'), 'utf8')).args).toEqual({ command });
+    expect((await readAudit()).filter((entry) => entry.detail.includes(command))).toHaveLength(3);
+  });
+
+  it('refuses text that would not look like what it does', async () => {
+    await setLevel('oci1', 'approve', 'admin');
+    for (const command of ['id\u202Emr', 'ls\u200b', 'a\rb', 'a\u001b[2K', ' ', 'x'.repeat(4001)]) {
+      await expect(requestChange(repair(command), 'ai')).rejects.toThrow(/character/);
+    }
+  });
+});
+
 describe('ssh client', () => {
   it('pins the host key, uses only its own key and hides the hub environment', async () => {
     process.env.JWT_SECRET_FOR_TEST = 'hub-secret';

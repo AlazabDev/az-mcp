@@ -10,6 +10,15 @@ import type { AccessLevel, OpsData, OpsRequest, OpsServer } from './types';
 const REFRESH_MS = 10_000;
 const ADD_COMMAND = 'bash deploy/alazab/ops/add-server.sh oci1 USER@HOST';
 
+const Code: React.FC<{ text: string }> = ({ text }) => (
+  <pre
+    className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-all rounded border border-[var(--hub-line)] p-3 text-left text-xs"
+    dir="ltr"
+  >
+    {text}
+  </pre>
+);
+
 const OpsPage: React.FC = () => {
   const { t, i18n } = useTranslation();
   const [data, setData] = useState<OpsData | null>(null);
@@ -40,9 +49,11 @@ const OpsPage: React.FC = () => {
   };
 
   const nameOf = ({ op, args }: OpsRequest): string =>
-    op === 'task'
-      ? t('alazab.ops.task', { name: args.task })
-      : `${t(`alazab.ops.actions.${args.action}`)} ${args.service}`;
+    op === 'command'
+      ? t('alazab.ops.command')
+      : op === 'task'
+        ? t('alazab.ops.task', { name: args.task })
+        : `${t(`alazab.ops.actions.${args.action}`)} ${args.service}`;
   const decide = (request: OpsRequest, approve: boolean) => {
     const question = t('alazab.ops.confirm', { change: nameOf(request), server: request.server });
     if (!approve || window.confirm(question)) {
@@ -50,7 +61,10 @@ const OpsPage: React.FC = () => {
     }
   };
   const setLevel = (server: OpsServer, level: AccessLevel) => {
-    if (level !== 'operate' || window.confirm(t('alazab.ops.confirmOperate', { server: server.id }))) {
+    if (
+      level !== 'operate' ||
+      window.confirm(t('alazab.ops.confirmOperate', { server: server.id }))
+    ) {
       void run(apiPut(`/alazab-ops/servers/${server.id}/level`, { level }));
     }
   };
@@ -58,7 +72,8 @@ const OpsPage: React.FC = () => {
     new Date(value).toLocaleString(i18n.language, { dateStyle: 'short', timeStyle: 'medium' });
 
   const pending = data?.requests.filter((request) => request.status === 'pending') ?? [];
-  const recent = data?.requests.filter((request) => request.status !== 'pending').slice(0, 10) ?? [];
+  const recent =
+    data?.requests.filter((request) => request.status !== 'pending').slice(0, 10) ?? [];
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -96,7 +111,17 @@ const OpsPage: React.FC = () => {
                     {request.id}
                   </span>
                 </div>
-                <p className="break-words text-sm">{t('alazab.ops.reason', { reason: request.reason })}</p>
+                {request.op === 'command' && (
+                  <>
+                    <Code text={request.args.command} />
+                    <p className="text-sm text-amber-700 dark:text-amber-400">
+                      {t('alazab.ops.commandHint')}
+                    </p>
+                  </>
+                )}
+                <p className="break-words text-sm">
+                  {t('alazab.ops.reason', { reason: request.reason })}
+                </p>
                 <p className="hub-sub">{t('alazab.ops.by', { actor: request.actor })}</p>
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -177,6 +202,13 @@ const OpsPage: React.FC = () => {
                     </span>
                     <span className="hub-sub">{formatTime(request.updatedAt)}</span>
                   </div>
+                  {request.op === 'command' && (
+                    <details className="mt-1">
+                      <summary className="cursor-pointer">{t('alazab.ops.details')}</summary>
+                      <Code text={request.args.command} />
+                      {request.result?.output && <Code text={request.result.output} />}
+                    </details>
+                  )}
                   {request.error && (
                     <p className="whitespace-pre-wrap break-words text-red-600" dir="auto">
                       {request.error}
@@ -205,7 +237,10 @@ const OpsPage: React.FC = () => {
                   </thead>
                   <tbody>
                     {data.log.map((entry, index) => (
-                      <tr key={`${entry.at}-${index}`} style={{ borderTop: '1px solid var(--hub-line)' }}>
+                      <tr
+                        key={`${entry.at}-${index}`}
+                        style={{ borderTop: '1px solid var(--hub-line)' }}
+                      >
                         <td className="whitespace-nowrap p-3">{formatTime(entry.at)}</td>
                         <td className="p-3" dir="auto">
                           {entry.actor}

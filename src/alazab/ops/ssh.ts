@@ -17,7 +17,7 @@ export interface ServerConnection {
 }
 
 export interface AgentRequest {
-  op: 'health' | 'services' | 'logs' | 'ports' | 'action' | 'task';
+  op: 'health' | 'services' | 'logs' | 'ports' | 'inspect' | 'action' | 'task' | 'command';
   args?: Record<string, unknown>;
   requestId?: string;
   actor?: string;
@@ -27,7 +27,8 @@ const MAX_ANSWER = 1024 * 1024;
 const SERVER_ID = /^[a-z][a-z0-9-]{1,30}$/;
 
 export const getOpsDir = (): string => path.join(getDataDir(), 'alazab-ops');
-const serverFile = (id: string, suffix: string) => path.join(getOpsDir(), 'servers', `${id}${suffix}`);
+const serverFile = (id: string, suffix: string) =>
+  path.join(getOpsDir(), 'servers', `${id}${suffix}`);
 
 const parseConnection = (id: string, raw: string): ServerConnection => {
   const { host, port, user, machineId } = JSON.parse(raw) as Partial<ServerConnection>;
@@ -59,7 +60,9 @@ export const listConnections = async (): Promise<ServerConnection[]> => {
     .filter((name) => name.endsWith('.json') && SERVER_ID.test(name.slice(0, -5)))
     .map((name) => name.slice(0, -5))
     .sort();
-  return Promise.all(ids.map(async (id) => parseConnection(id, await fs.readFile(serverFile(id, '.json'), 'utf8'))));
+  return Promise.all(
+    ids.map(async (id) => parseConnection(id, await fs.readFile(serverFile(id, '.json'), 'utf8'))),
+  );
 };
 
 export const getConnection = async (id: string): Promise<ServerConnection> => {
@@ -69,7 +72,9 @@ export const getConnection = async (id: string): Promise<ServerConnection> => {
 };
 
 const explain = (stderr: string): string => {
-  if (/host key verification failed|identification has changed|no .*host key is known/i.test(stderr)) {
+  if (
+    /host key verification failed|identification has changed|no .*host key is known/i.test(stderr)
+  ) {
     return 'its SSH identity does not match the saved one, so nothing was sent. If the server was rebuilt, run add-server.sh again';
   }
   if (/permission denied/i.test(stderr)) return 'the server refused the hub key';
@@ -85,7 +90,7 @@ export const callAgent = async (
   timeoutMs = 45_000,
 ): Promise<Record<string, unknown>> => {
   const { id, host, port, user, machineId } = connection;
-  const changes = request.op === 'action' || request.op === 'task';
+  const changes = ['action', 'task', 'command'].includes(request.op);
   const options = [
     'IdentitiesOnly=yes',
     'IdentityAgent=none',
@@ -99,18 +104,32 @@ export const callAgent = async (
     'ServerAliveInterval=15',
     'ServerAliveCountMax=3',
   ];
-  const args = ['-T', '-F', 'none', '-i', path.join(getOpsDir(), 'id_ed25519'), '-p', String(port), '-l', user];
+  const args = [
+    '-T',
+    '-F',
+    'none',
+    '-i',
+    path.join(getOpsDir(), 'id_ed25519'),
+    '-p',
+    String(port),
+    '-l',
+    user,
+  ];
   const { code, stdout, stderr, stopped } = await new Promise<{
     code: number | null;
     stdout: string;
     stderr: string;
     stopped?: string;
   }>((resolve, reject) => {
-    const child = spawn('ssh', [...args, ...options.flatMap((option) => ['-o', option]), '--', host], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      // The hub's environment holds secrets; ssh gets none of it.
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C' },
-    });
+    const child = spawn(
+      'ssh',
+      [...args, ...options.flatMap((option) => ['-o', option]), '--', host],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // The hub's environment holds secrets; ssh gets none of it.
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, LANG: 'C' },
+      },
+    );
     const chunks: Buffer[] = [];
     let size = 0;
     let errorText = '';
@@ -136,12 +155,19 @@ export const callAgent = async (
     });
     child.on('close', (exitCode) => {
       clearTimeout(timer);
-      resolve({ code: exitCode, stdout: Buffer.concat(chunks).toString('utf8'), stderr: errorText, stopped });
+      resolve({
+        code: exitCode,
+        stdout: Buffer.concat(chunks).toString('utf8'),
+        stderr: errorText,
+        stopped,
+      });
     });
     child.stdin.end(JSON.stringify({ ...request, machineId }));
   });
 
-  const unknown = changes ? ' The change may still have happened: check the service before trying again.' : '';
+  const unknown = changes
+    ? ' The change may still have happened: check the service before trying again.'
+    : '';
   if (stopped) throw new AlazabError(`${id}: ${stopped}.${unknown}`, 504);
   let answer: { ok?: unknown; data?: unknown; error?: unknown };
   try {
@@ -153,10 +179,15 @@ export const callAgent = async (
       const sent = reason === 'the SSH connection failed' ? unknown : '';
       throw new AlazabError(`${id}: ${reason}.${sent}`, 502);
     }
-    throw new AlazabError(`${id}: the agent did not answer correctly; run add-server.sh again.${unknown}`, 502);
+    throw new AlazabError(
+      `${id}: the agent did not answer correctly; run add-server.sh again.${unknown}`,
+      502,
+    );
   }
   if (answer.ok !== true) {
-    throw new AlazabError(`${id}: ${redactText(String(answer.error ?? 'the agent refused')).slice(0, 2000)}`);
+    throw new AlazabError(
+      `${id}: ${redactText(String(answer.error ?? 'the agent refused')).slice(0, 2000)}`,
+    );
   }
   return redactDeep(answer.data) as Record<string, unknown>;
 };

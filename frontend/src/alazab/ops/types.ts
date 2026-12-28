@@ -10,12 +10,13 @@ export interface OpsServer {
 export interface OpsRequest {
   id: string;
   server: string;
-  op: 'action' | 'task';
+  op: 'action' | 'task' | 'command';
   args: Record<string, string>;
   reason: string;
   actor: string;
   status: RequestStatus;
   updatedAt: string;
+  result?: { output?: string };
   error?: string;
 }
 
@@ -43,4 +44,5 @@ export interface Health {
   failedServices: string[];
   rebootRequired: boolean;
   allowedToChange: string[];
+  commands?: boolean;
 }

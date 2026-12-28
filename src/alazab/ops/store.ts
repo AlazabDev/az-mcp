@@ -1,7 +1,13 @@
 import { AlazabError } from '../errors.js';
 import { createJsonStore } from '../jsonStore.js';
 import { audit } from './audit.js';
-import { callAgent, getConnection, listConnections, type AgentRequest, type ServerConnection } from './ssh.js';
+import {
+  callAgent,
+  getConnection,
+  listConnections,
+  type AgentRequest,
+  type ServerConnection,
+} from './ssh.js';
 
 /** What AI clients may do on a server. The agent's own allow list applies on top of it. */
 export const ACCESS_LEVELS = ['off', 'read', 'approve', 'operate'] as const;
@@ -14,7 +20,7 @@ export interface OpsRequest {
   server: string;
   /** The machine the request was made for. A replaced server needs a new request. */
   machineId: string;
-  op: 'action' | 'task';
+  op: 'action' | 'task' | 'command';
   args: Record<string, string>;
   reason: string;
   actor: string;
@@ -36,9 +42,12 @@ interface OpsFile {
 
 export const PENDING_TTL_MS = 60 * 60_000;
 const RUNNING_LIMIT_MS = 20 * 60_000;
+const HIDDEN_CHARACTERS =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u0008\u000b-\u001f\u007f-\u00a0\u00ad\u061c\u200b-\u200f\u2028-\u202f\u2060-\u206f\u3000\ufeff]/;
 const MAX_PENDING = 20;
 const MAX_REQUESTS = 200;
-const TIMEOUTS = { action: 180_000, task: 930_000 } as const;
+const TIMEOUTS = { action: 180_000, task: 930_000, command: 640_000 } as const;
 
 const store = createJsonStore<OpsFile>('alazab-ops.json', () => ({
   version: 1,
@@ -57,7 +66,10 @@ const settle = (file: OpsFile): void => {
   for (const request of file.requests) {
     if (request.status === 'pending' && now - Date.parse(request.createdAt) > PENDING_TTL_MS) {
       request.status = 'expired';
-    } else if (request.status === 'running' && now - Date.parse(request.updatedAt) > RUNNING_LIMIT_MS) {
+    } else if (
+      request.status === 'running' &&
+      now - Date.parse(request.updatedAt) > RUNNING_LIMIT_MS
+    ) {
       request.status = 'failed';
       request.error = 'The hub lost track of this change. It may have happened: check the service.';
     }
@@ -70,13 +82,20 @@ const read = async (): Promise<OpsFile> => {
   return file;
 };
 
-export const isOpsEnabled = async (): Promise<boolean> => (await store.read()).accessEnabled === true;
+export const isOpsEnabled = async (): Promise<boolean> =>
+  (await store.read()).accessEnabled === true;
 
 export const setOpsEnabled = async (enabled: boolean, actor: string): Promise<void> => {
   await store.update((file) => {
     file.accessEnabled = enabled;
   });
-  await audit({ actor, server: '-', event: 'access', detail: enabled ? 'on' : 'off', outcome: 'ok' });
+  await audit({
+    actor,
+    server: '-',
+    event: 'access',
+    detail: enabled ? 'on' : 'off',
+    outcome: 'ok',
+  });
 };
 
 export const setLevel = async (id: string, level: unknown, actor: string): Promise<void> => {
@@ -93,7 +112,9 @@ export const listServers = async () => {
   return connections.map(({ id, host }) => ({ id, host, level: levelOf(file, id) }));
 };
 
-const requireLevel = async (id: string): Promise<{ connection: ServerConnection; level: AccessLevel }> => {
+const requireLevel = async (
+  id: string,
+): Promise<{ connection: ServerConnection; level: AccessLevel }> => {
   const connection = await getConnection(id);
   const level = levelOf(await read(), id);
   if (level === 'off') throw new AlazabError(`${id} is switched off for AI clients`, 403);
@@ -108,7 +129,12 @@ export const readServer = async (
   checkLevel = true,
 ): Promise<Record<string, unknown>> => {
   const connection = checkLevel ? (await requireLevel(id)).connection : await getConnection(id);
-  const entry = { actor, server: id, event: request.op, detail: JSON.stringify(request.args ?? {}) };
+  const entry = {
+    actor,
+    server: id,
+    event: request.op,
+    detail: JSON.stringify(request.args ?? {}),
+  };
   try {
     const data = await callAgent(connection, { ...request, actor });
     await audit({ ...entry, outcome: 'ok' });
@@ -127,10 +153,15 @@ const find = (file: OpsFile, id: string): OpsRequest => {
 
 export const getRequest = async (id: string): Promise<OpsRequest> => find(await read(), id);
 
-export const listRequests = async (): Promise<OpsRequest[]> => [...(await read()).requests].reverse();
+export const listRequests = async (): Promise<OpsRequest[]> =>
+  [...(await read()).requests].reverse();
 
 const describeChange = ({ op, args }: Pick<OpsRequest, 'op' | 'args'>): string =>
-  op === 'action' ? `${args.action} ${args.service}` : `task ${args.task}`;
+  op === 'action'
+    ? `${args.action} ${args.service}`
+    : op === 'task'
+      ? `task ${args.task}`
+      : `command: ${args.command}`;
 
 /** Run a request that is already marked `running`. It always ends in `done` or `failed`. */
 const execute = async (request: OpsRequest, connection: ServerConnection): Promise<OpsRequest> => {
@@ -144,7 +175,11 @@ const execute = async (request: OpsRequest, connection: ServerConnection): Promi
     outcome =
       result.ok === true
         ? { status: 'done', result }
-        : { status: 'failed', result, error: 'It ran, but the result is not healthy. See the result.' };
+        : {
+            status: 'failed',
+            result,
+            error: 'It ran, but the result is not healthy. See the result.',
+          };
   } catch (error) {
     outcome = {
       status: 'failed',
@@ -186,6 +221,15 @@ export const requestChange = async (
       403,
     );
   }
+  if (input.op === 'command') {
+    const { command } = input.args;
+    if (!command.trim() || command.length > 4000)
+      throw new AlazabError('command must be 1 to 4000 characters');
+    // What the administrator reads must be what runs: nothing invisible, nothing that reorders the text.
+    if (HIDDEN_CHARACTERS.test(command)) {
+      throw new AlazabError('The command contains invisible or control characters');
+    }
+  }
   const reason = input.reason.trim().slice(0, 500);
   if (!reason) throw new AlazabError('Give a reason for the change');
 
@@ -193,7 +237,8 @@ export const requestChange = async (
     settle(file);
     // Read again inside the lock: the administrator may have lowered the level meanwhile.
     const current = levelOf(file, input.server);
-    if (current === 'off' || current === 'read') throw new AlazabError('The access level changed', 403);
+    if (current === 'off' || current === 'read')
+      throw new AlazabError('The access level changed', 403);
     const same = file.requests.find(
       (item) =>
         (item.status === 'pending' || item.status === 'running') &&
@@ -214,14 +259,17 @@ export const requestChange = async (
       args: input.args,
       reason,
       actor,
-      status: current === 'operate' ? 'running' : 'pending',
+      // A free command always waits for the administrator, whatever the level is.
+      status: current === 'operate' && input.op !== 'command' ? 'running' : 'pending',
       createdAt: now,
       updatedAt: now,
     };
     file.nextId += 1;
     file.requests.push(item);
     while (file.requests.length > MAX_REQUESTS) {
-      const index = file.requests.findIndex((old) => old.status !== 'pending' && old.status !== 'running');
+      const index = file.requests.findIndex(
+        (old) => old.status !== 'pending' && old.status !== 'running',
+      );
       if (index === -1) break;
       file.requests.splice(index, 1);
     }
@@ -250,12 +298,17 @@ export const requestChange = async (
 };
 
 /** The administrator's decision, from the dashboard only. No MCP tool reaches this. */
-export const decideRequest = async (id: string, approve: boolean, admin: string): Promise<OpsRequest> => {
+export const decideRequest = async (
+  id: string,
+  approve: boolean,
+  admin: string,
+): Promise<OpsRequest> => {
   const connections = await listConnections();
   const request = await store.update((file) => {
     settle(file);
     const item = find(file, id);
-    if (item.status !== 'pending') throw new AlazabError(`${id} is no longer waiting: ${item.status}`, 409);
+    if (item.status !== 'pending')
+      throw new AlazabError(`${id} is no longer waiting: ${item.status}`, 409);
     if (approve) {
       const connection = connections.find((entry) => entry.id === item.server);
       if (connection?.machineId !== item.machineId) {

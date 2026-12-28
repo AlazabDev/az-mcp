@@ -29,7 +29,10 @@ export const audit = async (record: Omit<AuditRecord, 'at'>): Promise<void> => {
 export const readAudit = async (limit = 100, server?: string): Promise<AuditRecord[]> => {
   const files = await fs.readdir(auditDir()).catch(() => [] as string[]);
   const records: AuditRecord[] = [];
-  for (const file of files.filter((name) => /^\d{4}-\d{2}\.jsonl$/.test(name)).sort().reverse()) {
+  for (const file of files
+    .filter((name) => /^\d{4}-\d{2}\.jsonl$/.test(name))
+    .sort()
+    .reverse()) {
     const lines = (await fs.readFile(path.join(auditDir(), file), 'utf8')).split('\n').reverse();
     for (const line of lines) {
       if (!line) continue;

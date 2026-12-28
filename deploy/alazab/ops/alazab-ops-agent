@@ -2,9 +2,10 @@
 """AlazabCore agent: the only program the operations hub can run on this server.
 
 The hub's SSH key is bound to this file by a forced command. It reads one JSON request from
-stdin, runs one operation from the fixed list below and prints one JSON answer. There is no
-shell and no free-form command. What may be changed on this server is decided here, by the
-root-owned file /etc/alazab-ops/config.json, not by the hub.
+stdin, runs one operation from the fixed list below and prints one JSON answer. What may be
+changed on this server is decided here, by the root-owned file /etc/alazab-ops/config.json, not
+by the hub. A free command runs only where the owner switched commands on in that file, and the
+hub sends one only after the owner approved its exact text on the dashboard.
 
 Works on Python 3.6 or newer, standard library only.
 """
@@ -14,19 +15,21 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import syslog
 import time
 
-VERSION = 1
+VERSION = 2
 CONFIG_DIR = os.path.realpath("/etc/alazab-ops")
 CONFIG = os.path.join(CONFIG_DIR, "config.json")
 TASKS = os.path.join(CONFIG_DIR, "tasks")
 LOCK = "/run/alazab-ops.lock"
-MAX_REQUEST = 16 * 1024
+MAX_REQUEST = 32 * 1024
 MAX_OUTPUT = 200 * 1024
 PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$")
@@ -76,7 +79,7 @@ def load_config():
     allow = config.get("allow", [])
     if not isinstance(allow, list) or not all(isinstance(item, str) for item in allow):
         raise Refused("config.json: allow must be a list of names")
-    return {"allow": allow}
+    return {"allow": allow, "commands": config.get("commands") is True}
 
 
 # --- services: "nginx", "pm2:api" or "docker:erp" ---------------------------------------------
@@ -211,7 +214,7 @@ def op_health(_args, config):
             "memory": {"totalMb": mem.get("MemTotal"), "availableMb": mem.get("MemAvailable"),
                        "swapTotalMb": mem.get("SwapTotal"), "swapFreeMb": mem.get("SwapFree")},
             "disks": disks, "failedServices": failed, "rebootRequired": os.path.exists("/var/run/reboot-required"),
-            "allowedToChange": config["allow"], "tasks": list(tasks())}
+            "allowedToChange": config["allow"], "commands": config["commands"], "tasks": list(tasks())}
 
 
 def op_services(_args, config):
@@ -290,6 +293,72 @@ def op_ports(_args, _config):
     return {"listening": [{"protocol": a, "address": b, "process": c} for a, b, c in sorted(rows)]}
 
 
+def path_steps(path):
+    """Owner and mode of every folder on the way to a path, to see where access stops."""
+    steps, current = [], ""
+    for part in [""] + [p for p in path.split("/") if p]:
+        current = current.rstrip("/") + "/" + part
+        try:
+            info = os.lstat(current)
+        except OSError as error:
+            steps.append({"path": current, "problem": error.strerror})
+            break
+        try:
+            owner = pwd.getpwuid(info.st_uid).pw_name
+        except KeyError:
+            owner = str(info.st_uid)
+        step = {"path": current, "owner": owner, "mode": stat.filemode(info.st_mode)}
+        if stat.S_ISLNK(info.st_mode):
+            step["linkTo"] = os.readlink(current)
+            step["targetExists"] = os.path.exists(current)
+        steps.append(step)
+    return steps
+
+
+def op_inspect(args, _config):
+    """Why a systemd service cannot start: its program, user, folders and their permissions. No file contents."""
+    kind, name = parse_service(args.get("service"))
+    if kind != "systemd":
+        raise Refused("Only systemd services can be inspected; read the logs for pm2 and docker")
+    state = describe(kind, name)
+    text = run(["systemctl", "show", name + ".service", "-p", "User,Group,WorkingDirectory,ExecStart,FragmentPath,"
+                "DropInPaths,EnvironmentFiles,Restart,NRestarts,Result,ExecMainStatus"])
+    unit = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            unit[key] = (unit[key] + "\n" + value) if key in unit else value
+    user = unit.get("User") or "root"
+    argv = re.search(r"argv\[\]=(.*?) ; ignore_errors=", unit.get("ExecStart", ""), re.S)
+    command = argv.group(1) if argv else ""
+    unit["ExecStart"] = command
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    paths = [word for word in words if word.startswith("/")]
+    paths += [re.sub(r"^[!-]+", "", unit.get("WorkingDirectory", ""))]
+    paths += re.findall(r"^(/\S+)", unit.get("EnvironmentFiles", ""), re.M)
+    checked = []
+    for path in list(dict.fromkeys(p for p in paths if p.startswith("/")))[:12]:
+        access = {}
+        for flag, label in (("-r", "read"), ("-x", "execute")):
+            try:
+                access[label] = run(["test", flag, path], user=None if user == "root" else user, check=False)[0] == 0
+            except Refused:
+                access[label] = None
+        row = {"path": path, "serviceUserCan": access, "steps": path_steps(path)}
+        if os.path.isfile(path):
+            with open(path, "rb") as handle:
+                first = handle.read(200).split(b"\n")[0]
+            if first.startswith(b"#!"):
+                program = first[2:].decode("utf-8", "replace").strip()
+                row["interpreter"] = program
+                row["interpreterExists"] = bool(program) and os.path.exists(program.split()[0])
+        checked.append(row)
+    return {"state": state, "unit": unit, "runsAs": user, "paths": checked}
+
+
 def allowed(key, config):
     if key not in config["allow"]:
         raise Refused("%s is not allowed on this server. The owner can add it with add-server.sh --allow" % key)
@@ -346,8 +415,31 @@ def op_task(args, _config):
     return {"task": name, "exitCode": code, "ok": code == 0, "output": text[-20000:]}
 
 
-READ = {"health": op_health, "services": op_services, "logs": op_logs, "ports": op_ports}
-WRITE = {"action": op_action, "task": op_task}
+def op_command(args, config):
+    if not config["commands"]:
+        raise Refused("Commands are off on this server. The owner can switch them on with add-server.sh --commands on")
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > 4000:
+        raise Refused("command must be text of up to 4000 characters")
+    # Its own process group, so that a command that hangs is stopped together with everything it started.
+    child = subprocess.Popen(["/bin/bash", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, cwd="/root", start_new_session=True,
+                             env={"PATH": PATH, "LANG": "C.UTF-8", "HOME": "/root"})
+    late = False
+    try:
+        out = child.communicate(timeout=600)[0]
+    except subprocess.TimeoutExpired:
+        late = True
+        os.killpg(child.pid, signal.SIGKILL)
+        out = child.communicate()[0]
+    text = out.decode("utf-8", "replace").strip()
+    if late:
+        text += "\n--- stopped after 600 seconds; it may have changed something"
+    return {"exitCode": child.returncode, "ok": child.returncode == 0 and not late, "output": text[-20000:]}
+
+
+READ = {"inspect": op_inspect, "health": op_health, "services": op_services, "logs": op_logs, "ports": op_ports}
+WRITE = {"action": op_action, "task": op_task, "command": op_command}
 
 
 def main():
@@ -369,7 +461,7 @@ def main():
     config = load_config()
     if op in READ:
         return READ[op](args, config)
-    note = "%s %s request=%s by=%s" % (op, json.dumps(args)[:300], str(request.get("requestId"))[:40],
+    note = "%s %s request=%s by=%s" % (op, json.dumps(args)[:4500], str(request.get("requestId"))[:40],
                                        re.sub(r"[^\w .@()-]", "?", str(request.get("actor")))[:100])
     with open(LOCK, "w") as lock:
         try:
